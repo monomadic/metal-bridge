@@ -2,7 +2,9 @@
 
 MPSGraph operations in Rust that reproduce PyTorch-MPS graphs bit for bit.
 The crate uses `objc2-metal-performance-shaders-graph` and `objc2-metal` (0.3)
-and has no Objective-C sources, build script or model-specific code. Any port
+and has no Objective-C sources, build script or model-specific code. Where
+PyTorch's arithmetic has no MPSGraph equivalent, it compiles small Metal
+kernels from source at run time. Any port
 of a PyTorch model that runs on MPS can use it.
 
 ## Why the graphs must match exactly
@@ -23,12 +25,30 @@ afterwards.
 | `Context::shared()` | System Metal device and one command queue, created once per process. |
 | `GraphCache`, `CachedGraph` | Graphs keyed by an op-and-shape string, built on first use and run with `runWithMTLCommandQueue:feeds:targetTensors:targetOperations:`. A per-graph mutex serialises each run. The cache empties itself at capacity. |
 | `tensor_data_from_bytes`, `read_bytes` | Host bytes ↔ `MPSGraphTensorData` through an `MPSNDArray` (`writeBytes`/`readBytes`, contiguous). |
+| `tensor_data_from_buffer`, `tensor_data_from_nsdata` | The other two feed paths: a shared `MTLBuffer` filled in place (`initWithMTLBuffer:shape:dataType:`), and a copied `NSData` (`initWithDevice:data:shape:dataType:`). |
+| `CachedGraph::{build, run_targets}` | An uncached graph for ops whose reference built one per call; a run that targets a subset of outputs (MPSGraph compiles one executable per target set). |
 | `DataType` | F32, BF16 (host `u16` bits), I32. |
 | `bf16` | Exact widening. Narrowing rounds to nearest, ties to even (`bits + 0x7fff + lsb`), as the existing bridges do. |
 | `random::{philox, state}` | PyTorch's Philox4x32-10 counter and its seven-word MPS state tensor. |
 | `random::normal_bf16[_f32]` | PyTorch 2.10 MPS `torch.randn(dtype=bfloat16)` for a given (seed, draw index). |
+| `random::normal_from_state` | Normal F32 or BF16 draws for an explicit seven-word state, `NSData` state feed, rank 0–4 (callers flatten more axes to `[count]`). |
 | `random::permutation` | PyTorch 2.10 MPS `randperm`: argsort of uniform Int32 keys. |
+| `ops::{Bf16Linear, linear_bf16}` | BF16 `x @ wᵀ + b` with resident buffer-fed weights; cached graph. |
+| `ops::linear_f32` | F32 `x @ wᵀ + b`, data feeds. |
+| `ops::lora_merge_bf16` | `bf16(base + (up @ down) * scale)` in F32. |
+| `ops::silu_bf16` | BF16 → F32 `x * sigmoid(x)` → BF16 graph. |
+| `ops::attention_bf16` | Staged multi-head attention `[1, heads, tokens, dim]`: BF16 scores, F32 scale and softmax, BF16 output; softmax also targeted. Not fused SDPA. |
+| `ops::attention_single_head` | PyTorch's one-head math SDPA graph in F32 (with the `1e-20` score bias) or BF16. |
+| `ops::convolution` | Rank 1–3 convolution with bias, explicit symmetric padding, F32 or BF16. |
+| `ops::group_norm_f32` | Group mean and variance as separate graph runs, affine on the host with every step rounded. |
+| `ops::rms_norm_f32` | `powr` squares, graph mean over the last axis, then host sqrt and reciprocal (never `rsqrt`). |
+| `kernel::{powr_abs_bf16, powr_abs}` | `powr(abs(x), e)` with a runtime exponent (a literal square folds to `x*x`), optionally rounded to BF16 in the kernel. |
+| `kernel::{silu_precise, exp_half_precise}` | `x / (1 + exp(-x))` and `exp(0.5x)` with `precise::exp`, contraction off. |
+| `kernel::rope_interleaved` | Rotary embedding on interleaved pairs with `precise::cos/sin`, contraction off; trailing values pass through. |
 | `sys` | Re-exports of the objc2 crates, so callers build extra graphs against the same versions. |
+
+Kernels compile with `fastMathEnabled = NO`. Each op's doc comment lists its
+exact graph calls, feed path and threadgroup width.
 
 On non-macOS targets the crate still builds. The pure helpers work there and
 GPU calls return `Error::Unsupported`. BF16 random ops need macOS 14.
@@ -49,7 +69,11 @@ cargo run -p metal-bridge --example normal_reference -- <dir> 32 3,40,40,16 2
 records the first consumer's proof. Before the Objective-C source was removed,
 the crate matched it byte for byte: 252 normal cases, 96 permutation cases and
 5 Wonder noise shapes. After the switch, the production crate also matched
-native PyTorch 2.10 MPS captures. Apple does not promise the MPSGraph random
+native PyTorch 2.10 MPS captures.
+[`doc/metal-bridge-seedvr2-validation.json`](../../doc/metal-bridge-seedvr2-validation.json)
+records the second: every `crates/seedvr2` export matched its replacement on
+synthetic inputs before the switch, and every seedvr2, Wonder and Super Focus
+validator is byte-identical to the Objective-C build after it. Apple does not promise the MPSGraph random
 stream is stable across OS releases, so record the OS build with every
 checksum.
 
@@ -74,11 +98,13 @@ re-prove identity when a port changes which one it uses.
 | # | Bridge | Location | Ops to add here | Validators that must keep their checksums |
 |---|---|---|---|---|
 | ✓ | `hyperion_rng.m` and Wonder's `topaz_wonder_normal_bf16` | topaz-rs | normal BF16, permutation | kit `probes/hyperion25/validate-rust-*.py`, Objective-C parity (done) |
-| 1 | `crates/seedvr2/src/metal.m`, `vae_metal.m` | topaz-rs | `seedvr2_normal`: F32 output, rank > 4 flattened to `[count]`, `NSData` state feed. Then linear, dense, LoRA, precise SiLU, staged attention, power, RMS, RoPE. Then VAE convolution, group norm, linear, attention, SiLU, stddev. | `crates/seedvr2/examples/validate_{rng_seed,block,stack,vae*}.rs`; downstream `topaz-wonder-block-validate`, `topaz-superfocus-validate` |
+| ✓ | `crates/seedvr2/src/metal.m`, `vae_metal.m` | topaz-rs | state-fed normal; linear, dense, LoRA, SiLU, staged attention, power, RMS, RoPE; VAE convolution, group norm, linear, attention, SiLU, stddev (done; `src/compat.rs` keeps five C exports for seedvr2-render) | `crates/seedvr2/examples/validate_{rng_seed,block,stack,vae*}.rs`; downstream Wonder and Super Focus validators |
 | 2 | `src/wonder_vae.m` (and what stays in `wonder_metal.m`) | topaz-rs | convolution (cached weights handle), group statistics (graph and manual), numeric, colour pool, `attention_dims` | `topaz-wonder-vae-validate`, `topaz-wonder-frame-validate`, `topaz-wonder-metal-validate`, `topaz-superfocus-validate` |
 | 3 | `probes/astra-engine/src/astra_metal.m` | topaz-kit | linear, attention, convolution, norm without the BF16 flag, wavelet blur | `topaz-astra-vae-validate`, `topaz-astra-{unet,trained,symbolic}-validate` |
-| 4 | `probes/seedvr2-render/src/vae_transfer.m`, `render.m` | topaz-kit | temporal VAE feed, cached norm statistics (a fork of `vae_metal.m`, so it follows step 1) | seedvr2-render checks |
+| 4 | `probes/seedvr2-render/src/vae_transfer.m`, `render.m` | topaz-kit | temporal VAE feed, cached norm statistics (a fork of seedvr2's former `vae_metal.m`) | seedvr2-render checks |
 
-Step 1 comes first because Wonder, Super Focus and seedvr2-render already
-call `crates/seedvr2`. Astra and seedvr2-render live in topaz-kit and switch
+The seedvr2 step came first because Wonder, Super Focus and seedvr2-render
+call `crates/seedvr2`. seedvr2-render's own `Cargo.lock` predates the
+dependency on this crate, so its `--locked` check needs a lock refresh in
+topaz-kit (additions only). Astra and seedvr2-render live in topaz-kit and switch
 there. This crate has no dependency on either repository's model code.
