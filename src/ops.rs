@@ -140,7 +140,7 @@ pub fn linear_f32(
 
 /// Low-rank merge `bf16(base + (up @ down) * scale)`, widened to F32.
 ///
-/// Cached graph over F32 placeholders `base [n, k]`, `up [n, rank]`,
+/// Uncached graph over F32 placeholders `base [n, k]`, `up [n, rank]`,
 /// `down [rank, k]`: `matrixMultiplication(up, down)`, `multiplication` by an
 /// F32 scalar constant, `addition` to base, `castTensor:BFloat16`. Data
 /// feeds. PyTorch's LoRA merge first rounds the base to BF16; pass it already
@@ -553,15 +553,21 @@ mod imp {
         Ok(values)
     }
 
+    /// Run a cached graph and read its first output while the graph is still
+    /// held. Another thread may evict the entry from the cache at any time;
+    /// the results must not outlive the graph that produced them.
     fn run_cached(
         key: &str,
         feeds: &[&TensorData],
         build: impl FnOnce(&MPSGraph) -> Result<crate::graph::GraphIo>,
-    ) -> Result<Vec<Retained<TensorData>>> {
+        count: usize,
+        precision: Precision,
+    ) -> Result<Vec<f32>> {
         let context = Context::shared()?;
         let entry = GRAPHS.get_or_build(key, build)?;
         let graph = lock(&entry);
-        graph.run(context, feeds)
+        let results = graph.run(context, feeds)?;
+        read(&results[0], count, precision)
     }
 
     pub(super) fn linear_bf16(layer: &Bf16Linear, input: &[f32], m: usize) -> Result<Vec<f32>> {
@@ -570,21 +576,27 @@ mod imp {
         autoreleasepool(|_| {
             let x = bf16_buffer(context, input, &[m, k])?;
             let key = format!("linear.bf16:{m}:{n}:{k}");
-            let results = run_cached(&key, &[&x, &layer.weight, &layer.bias], |g| {
-                let xt = placeholder(g, &[m, k], DataType::BF16);
-                let wt = placeholder(g, &[n, k], DataType::BF16);
-                let bt = placeholder(g, &[n], DataType::BF16);
-                // SAFETY: tensors belong to this graph and shapes are compatible.
-                let y = unsafe {
-                    let transpose = g.transposeTensor_dimension_withDimension_name(&wt, 0, 1, None);
-                    let product = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
-                        &xt, &transpose, None,
-                    );
-                    g.additionWithPrimaryTensor_secondaryTensor_name(&product, &bt, None)
-                };
-                Ok((vec![xt, wt, bt], vec![y]))
-            })?;
-            read(&results[0], m * n, Precision::Bf16)
+            run_cached(
+                &key,
+                &[&x, &layer.weight, &layer.bias],
+                |g| {
+                    let xt = placeholder(g, &[m, k], DataType::BF16);
+                    let wt = placeholder(g, &[n, k], DataType::BF16);
+                    let bt = placeholder(g, &[n], DataType::BF16);
+                    // SAFETY: tensors belong to this graph and shapes are compatible.
+                    let y = unsafe {
+                        let transpose =
+                            g.transposeTensor_dimension_withDimension_name(&wt, 0, 1, None);
+                        let product = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
+                            &xt, &transpose, None,
+                        );
+                        g.additionWithPrimaryTensor_secondaryTensor_name(&product, &bt, None)
+                    };
+                    Ok((vec![xt, wt, bt], vec![y]))
+                },
+                m * n,
+                Precision::Bf16,
+            )
         })
     }
 
@@ -639,8 +651,9 @@ mod imp {
                 data_feed(context, up, &[n, rank], Precision::F32)?,
                 data_feed(context, down, &[rank, k], Precision::F32)?,
             ];
-            let key = format!("lora.bf16:{n}:{k}:{rank}:{:08x}", scale.to_bits());
-            let results = run_cached(&key, &[&feeds[0], &feeds[1], &feeds[2]], |g| {
+            // Built per call, as the replaced bridge did:
+            // a cached merge graph keeps its large F32 intermediates resident.
+            let graph = CachedGraph::build(|g| {
                 let b = placeholder(g, &[n, k], DataType::F32);
                 let u = placeholder(g, &[n, rank], DataType::F32);
                 let d = placeholder(g, &[rank, k], DataType::F32);
@@ -658,6 +671,7 @@ mod imp {
                 };
                 Ok((vec![b, u, d], vec![y]))
             })?;
+            let results = graph.run(context, &[&feeds[0], &feeds[1], &feeds[2]])?;
             read(&results[0], n * k, Precision::Bf16)
         })
     }
@@ -668,18 +682,24 @@ mod imp {
         autoreleasepool(|_| {
             let x = bf16_buffer(context, input, &[rows, width])?;
             let key = format!("silu.bf16:{rows}:{width}");
-            let results = run_cached(&key, &[&x], |g| {
-                let xt = placeholder(g, &[rows, width], DataType::BF16);
-                // SAFETY: tensors belong to this graph.
-                let y = unsafe {
-                    let f = g.castTensor_toType_name(&xt, MPSDataType::Float32, None);
-                    let s = g.sigmoidWithTensor_name(&f, None);
-                    let p = g.multiplicationWithPrimaryTensor_secondaryTensor_name(&f, &s, None);
-                    g.castTensor_toType_name(&p, MPSDataType::BFloat16, None)
-                };
-                Ok((vec![xt], vec![y]))
-            })?;
-            read(&results[0], rows * width, Precision::Bf16)
+            run_cached(
+                &key,
+                &[&x],
+                |g| {
+                    let xt = placeholder(g, &[rows, width], DataType::BF16);
+                    // SAFETY: tensors belong to this graph.
+                    let y = unsafe {
+                        let f = g.castTensor_toType_name(&xt, MPSDataType::Float32, None);
+                        let s = g.sigmoidWithTensor_name(&f, None);
+                        let p =
+                            g.multiplicationWithPrimaryTensor_secondaryTensor_name(&f, &s, None);
+                        g.castTensor_toType_name(&p, MPSDataType::BFloat16, None)
+                    };
+                    Ok((vec![xt], vec![y]))
+                },
+                rows * width,
+                Precision::Bf16,
+            )
         })
     }
 
@@ -703,33 +723,39 @@ mod imp {
                 bf16_buffer(context, v, &shape)?,
             ];
             let key = format!("attention.bf16:{tokens}:{heads}:{dim}");
-            let results = run_cached(&key, &[&feeds[0], &feeds[1], &feeds[2]], |g| {
-                let qt = placeholder(g, &shape, DataType::BF16);
-                let kt = placeholder(g, &shape, DataType::BF16);
-                let vt = placeholder(g, &shape, DataType::BF16);
-                let scale = f64::from((1.0 / (dim as f64).sqrt()) as f32);
-                // SAFETY: tensors belong to this graph and shapes are compatible.
-                let (out, probabilities) = unsafe {
-                    let kt_t = g.transposeTensor_dimension_withDimension_name(&kt, 2, 3, None);
-                    let scores = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
-                        &qt, &kt_t, None,
-                    );
-                    let scores = g.castTensor_toType_name(&scores, MPSDataType::Float32, None);
-                    let factor = g.constantWithScalar_dataType(scale, MPSDataType::Float32);
-                    let scores = g.multiplicationWithPrimaryTensor_secondaryTensor_name(
-                        &scores, &factor, None,
-                    );
-                    let sm = g.softMaxWithTensor_axis_name(&scores, 3, None);
-                    let product = g
-                        .matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(&sm, &vt, None);
-                    (
-                        g.castTensor_toType_name(&product, MPSDataType::BFloat16, None),
-                        g.castTensor_toType_name(&sm, MPSDataType::BFloat16, None),
-                    )
-                };
-                Ok((vec![qt, kt, vt], vec![out, probabilities]))
-            })?;
-            read(&results[0], heads * tokens * dim, Precision::Bf16)
+            run_cached(
+                &key,
+                &[&feeds[0], &feeds[1], &feeds[2]],
+                |g| {
+                    let qt = placeholder(g, &shape, DataType::BF16);
+                    let kt = placeholder(g, &shape, DataType::BF16);
+                    let vt = placeholder(g, &shape, DataType::BF16);
+                    let scale = f64::from((1.0 / (dim as f64).sqrt()) as f32);
+                    // SAFETY: tensors belong to this graph and shapes are compatible.
+                    let (out, probabilities) = unsafe {
+                        let kt_t = g.transposeTensor_dimension_withDimension_name(&kt, 2, 3, None);
+                        let scores = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
+                            &qt, &kt_t, None,
+                        );
+                        let scores = g.castTensor_toType_name(&scores, MPSDataType::Float32, None);
+                        let factor = g.constantWithScalar_dataType(scale, MPSDataType::Float32);
+                        let scores = g.multiplicationWithPrimaryTensor_secondaryTensor_name(
+                            &scores, &factor, None,
+                        );
+                        let sm = g.softMaxWithTensor_axis_name(&scores, 3, None);
+                        let product = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
+                            &sm, &vt, None,
+                        );
+                        (
+                            g.castTensor_toType_name(&product, MPSDataType::BFloat16, None),
+                            g.castTensor_toType_name(&sm, MPSDataType::BFloat16, None),
+                        )
+                    };
+                    Ok((vec![qt, kt, vt], vec![out, probabilities]))
+                },
+                heads * tokens * dim,
+                Precision::Bf16,
+            )
         })
     }
 

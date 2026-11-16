@@ -76,7 +76,7 @@ pub const MAX_STATE_ELEMENTS: usize = 67_108_864;
 /// standard deviation 1). Unlike [`normal_bf16`], the state is an `NSData`
 /// feed (`initWithDevice:data:shape:dataType:`). `shape` has rank 0–4; a
 /// caller with more axes passes the flattened `[count]`, which draws the same
-/// row-major stream. BF16 needs macOS 14.
+/// row-major stream. The graph is built per call. BF16 needs macOS 14.
 pub fn normal_from_state(
     state: &[u32; 7],
     shape: &[usize],
@@ -268,9 +268,9 @@ mod imp {
             }
         };
         let context = Context::shared()?;
-        let key = format!("random.normal.state:{data_type:?}:{shape:?}");
         autoreleasepool(|_| {
-            let entry = GRAPHS.get_or_build(&key, |graph| {
+            // Built per call, as the reference bridge did.
+            let graph = crate::CachedGraph::build(|graph| {
                 let placeholder = state_placeholder(graph);
                 // SAFETY: plain descriptor construction and property setters.
                 let descriptor = unsafe {
@@ -286,7 +286,6 @@ mod imp {
                 let random = random_tensor(graph, shape, &descriptor, &placeholder)?;
                 Ok((vec![placeholder], vec![random]))
             })?;
-            let graph = lock(&entry);
             let words: Vec<u8> = state.iter().flat_map(|w| w.to_ne_bytes()).collect();
             let feed = tensor_data_from_nsdata(context, DataType::I32, &[7], &words)?;
             let results = graph.run(context, &[&feed])?;
