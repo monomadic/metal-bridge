@@ -1,0 +1,150 @@
+//! MPSGraph operations that reproduce PyTorch-MPS graphs bit for bit.
+//!
+//! PyTorch's MPS backend lowers tensor operations to Apple's MPSGraph. A Rust
+//! port matches it exactly only when it builds the *same* graph operations,
+//! with the same data types, staging and feed layout. This crate holds the
+//! shared pieces such ports need:
+//!
+//! * [`Context`]: the process-wide Metal device and command queue.
+//! * [`GraphCache`] / [`CachedGraph`]: compiled graphs keyed by operation and
+//!   shape, with serialised execution.
+//! * [`TensorData`] helpers: host bytes in and out of `MPSGraphTensorData`.
+//! * [`bf16`]: F32 ↔ BF16 bit conversions with the rounding PyTorch uses.
+//! * [`random`]: PyTorch's MPS Philox generator contract (normal draws and
+//!   random-key permutations).
+//!
+//! Every operation here documents the exact MPSGraph calls it makes. Changing
+//! any of them changes output bits, so consumers re-prove bit-identity before
+//! switching to a new operation or version.
+//!
+//! On platforms other than macOS the crate builds, the pure helpers work and
+//! every GPU operation returns [`Error::Unsupported`].
+
+pub mod bf16;
+pub mod random;
+
+#[cfg(target_os = "macos")]
+mod device;
+#[cfg(target_os = "macos")]
+mod graph;
+#[cfg(target_os = "macos")]
+mod tensor;
+
+#[cfg(target_os = "macos")]
+pub use device::Context;
+#[cfg(target_os = "macos")]
+pub use graph::{CachedGraph, GraphCache};
+#[cfg(target_os = "macos")]
+pub use tensor::{read_bytes, shape_array, tensor_data_from_bytes, TensorData};
+
+/// Re-exported Apple bindings so consumers build graphs against the same
+/// versions this crate links.
+#[cfg(target_os = "macos")]
+pub mod sys {
+    pub use objc2;
+    pub use objc2_foundation;
+    pub use objc2_metal;
+    pub use objc2_metal_performance_shaders;
+    pub use objc2_metal_performance_shaders_graph;
+}
+
+use std::fmt;
+
+/// Failure of a bridge operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Shape, element count or buffer length rejected before touching Metal.
+    InvalidShape(String),
+    /// The operation needs a newer OS (for example BF16 needs macOS 14).
+    OsTooOld(&'static str),
+    /// No Metal device or command queue.
+    DeviceUnavailable,
+    /// Building or running the graph did not produce the expected tensor.
+    Graph(String),
+    /// Host allocation failed.
+    Allocation(String),
+    /// GPU operations are only available on macOS.
+    Unsupported,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::InvalidShape(message) => write!(f, "invalid shape: {message}"),
+            Error::OsTooOld(message) => write!(f, "{message}"),
+            Error::DeviceUnavailable => f.write_str("Metal device or command queue unavailable"),
+            Error::Graph(message) => write!(f, "MPSGraph failed: {message}"),
+            Error::Allocation(message) => write!(f, "allocation failed: {message}"),
+            Error::Unsupported => f.write_str("MPSGraph operations require macOS"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Element types the bridge moves between host memory and MPSGraph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DataType {
+    F32,
+    /// Stored on the host as raw `u16` bit patterns; see [`bf16`].
+    BF16,
+    I32,
+}
+
+impl DataType {
+    /// Bytes per element.
+    pub const fn size(self) -> usize {
+        match self {
+            DataType::F32 | DataType::I32 => 4,
+            DataType::BF16 => 2,
+        }
+    }
+}
+
+/// Validate a shape and return its element count.
+///
+/// Rejects empty shapes, zero or oversized dimensions (more than `i32::MAX`,
+/// which MPSGraph shapes cannot hold), overflow and counts above `max_count`.
+pub fn element_count(shape: &[usize], max_rank: usize, max_count: usize) -> Result<usize> {
+    if shape.is_empty() || shape.len() > max_rank {
+        return Err(Error::InvalidShape(format!(
+            "rank {} outside 1..={max_rank}",
+            shape.len()
+        )));
+    }
+    let mut product = 1usize;
+    for &dimension in shape {
+        if dimension == 0 || dimension > i32::MAX as usize {
+            return Err(Error::InvalidShape(format!("dimension {dimension}")));
+        }
+        product = product
+            .checked_mul(dimension)
+            .filter(|&p| p <= max_count)
+            .ok_or_else(|| {
+                Error::InvalidShape(format!("{shape:?} exceeds {max_count} elements"))
+            })?;
+    }
+    Ok(product)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn element_count_rejects_bad_shapes() {
+        for shape in [
+            &[][..],
+            &[0][..],
+            &[1, 1, 1, 1, 1][..],
+            &[16_777_217][..],
+            &[usize::MAX, 2][..],
+            &[1 << 31][..],
+        ] {
+            assert!(element_count(shape, 4, 16_777_216).is_err(), "{shape:?}");
+        }
+        assert_eq!(element_count(&[3, 40, 40, 16], 4, 16_777_216), Ok(76_800));
+    }
+}

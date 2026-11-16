@@ -1,0 +1,15 @@
+[package]
+name = "metal-bridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "MPSGraph operations that reproduce PyTorch-MPS graphs bit for bit"
+publish = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSObject", "NSString", "NSValue"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLAllocation", "MTLDevice", "MTLCommandQueue", "MTLResource", "MTLBuffer"] }
+objc2-metal-performance-shaders = { version = "0.3", default-features = false, features = ["std", "MPSCore", "MPSCoreTypes", "MPSNDArray"] }
+objc2-metal-performance-shaders-graph = { version = "0.3", default-features = false, features = ["std", "objc2-metal-performance-shaders", "MPSGraph", "MPSGraphCore", "MPSGraphTensor", "MPSGraphTensorData", "MPSGraphDevice", "MPSGraphMemoryOps", "MPSGraphOperation", "MPSGraphRandomOps", "MPSGraphSortOps"] }
