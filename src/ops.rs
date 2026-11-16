@@ -1,0 +1,971 @@
+//! Neural-network graph operations matching PyTorch-MPS lowerings.
+//!
+//! Host data is F32. Operations marked BF16 narrow their inputs on the host
+//! (round to nearest, ties to even; see [`crate::bf16`]), compute in MPSGraph,
+//! and widen the BF16 result back to F32 exactly.
+//!
+//! Each function names its feed path. "Buffer feed" means a shared
+//! `MTLBuffer` wrapped with `initWithMTLBuffer:shape:dataType:`; "data feed"
+//! means an `NSData` wrapped with `initWithDevice:data:shape:dataType:`.
+//! Results are read with `mpsndarray` then `readBytes:strideBytes:nil`.
+//! Graphs marked cached are kept in a process-wide cache keyed by operation
+//! and shape; the others are built for each call.
+
+use crate::{Error, Result};
+
+/// Largest element count of any operand.
+pub const MAX_ELEMENTS: usize = i32::MAX as usize;
+
+fn count(shape: &[usize]) -> Result<usize> {
+    crate::element_count(shape, 5, MAX_ELEMENTS)
+}
+
+fn check_len(name: &str, values: &[f32], shape: &[usize]) -> Result<usize> {
+    let n = count(shape)?;
+    if values.len() != n {
+        return Err(Error::InvalidShape(format!(
+            "{name}: {} values for {shape:?}",
+            values.len()
+        )));
+    }
+    Ok(n)
+}
+
+/// Element type a precision-switched operation computes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Precision {
+    F32,
+    /// Inputs narrowed to BF16 on the host; output widened from BF16.
+    Bf16,
+}
+
+/// A BF16 dense layer whose weight `[n, k]` and bias `[n]` stay on the device.
+///
+/// [`Bf16Linear::apply`] builds (cached) `y = x @ transpose(w, 0, 1) + b` from
+/// BF16 placeholders `x [m, k]`, `w [n, k]`, `b [n]`: `transposeTensor:0,1`,
+/// `matrixMultiplication`, `addition`. All three are buffer feeds; the
+/// output stays BF16. Needs macOS 14.
+pub struct Bf16Linear {
+    n: usize,
+    k: usize,
+    #[cfg(target_os = "macos")]
+    weight: objc2::rc::Retained<crate::TensorData>,
+    #[cfg(target_os = "macos")]
+    bias: objc2::rc::Retained<crate::TensorData>,
+}
+
+// SAFETY: the held tensor data are immutable after creation and only read by
+// graph runs.
+unsafe impl Send for Bf16Linear {}
+unsafe impl Sync for Bf16Linear {}
+
+impl Bf16Linear {
+    /// Narrow and upload the weight and bias.
+    pub fn new(weight: &[f32], bias: &[f32], n: usize, k: usize) -> Result<Self> {
+        check_len("linear weight", weight, &[n, k])?;
+        check_len("linear bias", bias, &[n])?;
+        #[cfg(target_os = "macos")]
+        {
+            imp::require_macos_14()?;
+            let context = crate::Context::shared()?;
+            objc2::rc::autoreleasepool(|_| {
+                Ok(Self {
+                    n,
+                    k,
+                    weight: imp::bf16_buffer(context, weight, &[n, k])?,
+                    bias: imp::bf16_buffer(context, bias, &[n])?,
+                })
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (n, k);
+            Err(Error::Unsupported)
+        }
+    }
+
+    /// `[m, k]` → `[m, n]`.
+    pub fn apply(&self, input: &[f32], m: usize) -> Result<Vec<f32>> {
+        check_len("linear input", input, &[m, self.k])?;
+        count(&[m, self.n])?;
+        #[cfg(target_os = "macos")]
+        {
+            imp::linear_bf16(self, input, m)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(Error::Unsupported)
+        }
+    }
+}
+
+/// One-shot BF16 linear: [`Bf16Linear::new`] then [`Bf16Linear::apply`].
+/// Weight and bias are uploaded through buffer feeds on every call.
+pub fn linear_bf16(
+    input: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    Bf16Linear::new(weight, bias, n, k)?.apply(input, m)
+}
+
+/// F32 linear, `x [m, k] @ transpose(w [n, k], 0, 1) + b [n]` → `[m, n]`.
+///
+/// Uncached graph: F32 placeholders, `transposeTensor:0,1`,
+/// `matrixMultiplication`, `addition`. Data feeds.
+pub fn linear_f32(
+    input: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<Vec<f32>> {
+    check_len("linear input", input, &[m, k])?;
+    check_len("linear weight", weight, &[n, k])?;
+    check_len("linear bias", bias, &[n])?;
+    count(&[m, n])?;
+    #[cfg(target_os = "macos")]
+    {
+        imp::linear_f32(input, weight, bias, m, n, k)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Low-rank merge `bf16(base + (up @ down) * scale)`, widened to F32.
+///
+/// Cached graph over F32 placeholders `base [n, k]`, `up [n, rank]`,
+/// `down [rank, k]`: `matrixMultiplication(up, down)`, `multiplication` by an
+/// F32 scalar constant, `addition` to base, `castTensor:BFloat16`. Data
+/// feeds. PyTorch's LoRA merge first rounds the base to BF16; pass it already
+/// rounded. Needs macOS 14.
+pub fn lora_merge_bf16(
+    base: &[f32],
+    up: &[f32],
+    down: &[f32],
+    scale: f32,
+    n: usize,
+    k: usize,
+    rank: usize,
+) -> Result<Vec<f32>> {
+    check_len("LoRA base", base, &[n, k])?;
+    check_len("LoRA up", up, &[n, rank])?;
+    check_len("LoRA down", down, &[rank, k])?;
+    #[cfg(target_os = "macos")]
+    {
+        imp::lora_merge_bf16(base, up, down, scale, n, k, rank)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = scale;
+        Err(Error::Unsupported)
+    }
+}
+
+/// SiLU of BF16 values computed in F32: cached graph BF16 placeholder
+/// `[rows, width]` → `castTensor:Float32` → `multiplication(f,
+/// sigmoid(f))` → `castTensor:BFloat16`. Buffer feed. Needs macOS 14.
+pub fn silu_bf16(input: &[f32], rows: usize, width: usize) -> Result<Vec<f32>> {
+    check_len("SiLU input", input, &[rows, width])?;
+    #[cfg(target_os = "macos")]
+    {
+        imp::silu_bf16(input, rows, width)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Staged multi-head attention in PyTorch's math (non-fused) form.
+///
+/// Cached graph over BF16 placeholders `q`, `k`, `v` of shape
+/// `[1, heads, tokens, dim]`: `transposeTensor(k, 2, 3)`,
+/// `matrixMultiplication(q, kᵀ)`, `castTensor:Float32`, `multiplication` by
+/// the scalar constant `(float)(1/sqrt(dim))` (`constantWithScalar:dataType:`),
+/// `softMax` on axis 3, `matrixMultiplication` by `v`, `castTensor:BFloat16`.
+/// The softmax is also cast to BF16 and targeted with the output, as PyTorch
+/// keeps it; only the output is returned. Buffer feeds. No mask, dropout or
+/// causal mode. Needs macOS 15.
+pub fn attention_bf16(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    heads: usize,
+    tokens: usize,
+    dim: usize,
+) -> Result<Vec<f32>> {
+    let shape = [1, heads, tokens, dim];
+    for (name, x) in [("q", q), ("k", k), ("v", v)] {
+        check_len(name, x, &shape)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        imp::attention_bf16(q, k, v, heads, tokens, dim)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
+/// Single-head attention as PyTorch's math SDPA graph builds it.
+///
+/// Uncached graph over placeholders `q [batches, 1, queries, width]`,
+/// `k [batches, 1, keys, width]`, `v [batches, 1, keys, value_width]` in the
+/// given precision: `transposeTensor(k, 2, 3)`, `matrixMultiplication`; in F32
+/// only, `addition` of a `[1]`-shaped `1e-20f` constant; `castTensor:Float32`;
+/// `multiplication` by a `[1]`-shaped `(float)(1/sqrt(width))` constant;
+/// `softMax` on axis 3; `matrixMultiplication` by `v`; cast to the precision.
+/// Data feeds. Returns `[batches, queries, value_width]`.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_single_head(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    batches: usize,
+    queries: usize,
+    keys: usize,
+    width: usize,
+    value_width: usize,
+    precision: Precision,
+) -> Result<Vec<f32>> {
+    check_len("q", q, &[batches, queries, width])?;
+    check_len("k", k, &[batches, keys, width])?;
+    check_len("v", v, &[batches, keys, value_width])?;
+    count(&[batches, queries, value_width])?;
+    #[cfg(target_os = "macos")]
+    {
+        imp::attention_single_head(
+            q,
+            k,
+            v,
+            batches,
+            queries,
+            keys,
+            width,
+            value_width,
+            precision,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = precision;
+        Err(Error::Unsupported)
+    }
+}
+
+/// Geometry of [`convolution`]: spatial rank 1–3, extents/kernel/stride/
+/// padding listed outermost first (depth, height, width).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Convolution<'a> {
+    pub batch: usize,
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub extent: &'a [usize],
+    pub kernel: &'a [usize],
+    pub stride: &'a [usize],
+    /// Symmetric padding per axis.
+    pub padding: &'a [usize],
+}
+
+impl Convolution<'_> {
+    /// Output extents, outermost first.
+    pub fn output_extent(&self) -> Result<Vec<usize>> {
+        let rank = self.extent.len();
+        if !(1..=3).contains(&rank)
+            || [self.kernel.len(), self.stride.len(), self.padding.len()] != [rank; 3]
+            || self.stride.contains(&0)
+            || self.kernel.contains(&0)
+        {
+            return Err(Error::InvalidShape(format!(
+                "convolution geometry {self:?}"
+            )));
+        }
+        (0..rank)
+            .map(|i| {
+                let padded = self.padding[i]
+                    .checked_mul(2)
+                    .and_then(|p| p.checked_add(self.extent[i]))
+                    .filter(|&p| p >= self.kernel[i])
+                    .ok_or_else(|| Error::InvalidShape(format!("convolution axis {i}")))?;
+                Ok((padded - self.kernel[i]) / self.stride[i] + 1)
+            })
+            .collect()
+    }
+
+    fn shapes(&self) -> Result<[Vec<usize>; 4]> {
+        let out = self.output_extent()?;
+        let mut x = vec![self.batch, self.in_channels];
+        let mut w = vec![self.out_channels, self.in_channels];
+        let mut b = vec![1, self.out_channels];
+        let mut y = vec![self.batch, self.out_channels];
+        if self.extent.len() == 1 {
+            x.push(1);
+            w.push(1);
+            b.push(1);
+            y.push(1);
+        }
+        x.extend_from_slice(self.extent);
+        w.extend_from_slice(self.kernel);
+        b.extend(std::iter::repeat_n(1, self.extent.len()));
+        y.extend_from_slice(&out);
+        Ok([x, w, b, y])
+    }
+}
+
+/// Dense convolution with bias, groups 1, dilation 1, explicit symmetric
+/// padding.
+///
+/// Uncached graph. Rank 3 uses `convolution3D` with an NCDHW/OIDHW
+/// descriptor; ranks 1 and 2 use `convolution2D` NCHW/OIHW (rank 1 as height
+/// 1, stride 1, no vertical padding). The bias placeholder has shape
+/// `[1, out, 1, …]` and is added with `addition`. All tensors in the given
+/// precision; data feeds. Input `[batch, in, extent…]`, weight
+/// `[out, in, kernel…]`, bias `[out]`; returns `[batch, out, output_extent…]`.
+pub fn convolution(
+    geometry: &Convolution<'_>,
+    input: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    precision: Precision,
+) -> Result<Vec<f32>> {
+    let [x, w, b, y] = geometry.shapes()?;
+    check_len("convolution input", input, &x)?;
+    check_len("convolution weight", weight, &w)?;
+    check_len("convolution bias", bias, &b)?;
+    count(&y)?;
+    #[cfg(target_os = "macos")]
+    {
+        imp::convolution(geometry, [&x, &w, &b, &y], input, weight, bias, precision)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = precision;
+        Err(Error::Unsupported)
+    }
+}
+
+/// F32 group normalization over `[batch, channels, spatial]` with affine
+/// weight and bias `[channels]`.
+///
+/// Statistics: uncached graph over an F32 `[batch, groups, channels/groups,
+/// spatial]` placeholder with `meanOfTensor` and `varianceOfTensor` on axes
+/// 2 and 3, run twice with one target each (mean, then variance). Data feed.
+/// Affine on the host, each step rounded separately:
+/// `inv = 1/sqrt(var + eps)`, `((x - mean) * inv) * weight + bias`.
+#[allow(clippy::too_many_arguments)]
+pub fn group_norm_f32(
+    input: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    batch: usize,
+    channels: usize,
+    spatial: usize,
+    groups: usize,
+    epsilon: f32,
+) -> Result<Vec<f32>> {
+    if groups == 0 || !channels.is_multiple_of(groups) {
+        return Err(Error::InvalidShape(format!(
+            "{channels} channels in {groups} groups"
+        )));
+    }
+    check_len("norm input", input, &[batch, channels, spatial])?;
+    check_len("norm weight", weight, &[channels])?;
+    check_len("norm bias", bias, &[channels])?;
+    #[cfg(target_os = "macos")]
+    {
+        let shape = [batch, groups, channels / groups, spatial];
+        let (mean, variance) = imp::group_moments(input, &shape)?;
+        let mut output = crate::tensor::try_zeroed::<f32>(input.len())?;
+        let per_group = channels / groups;
+        for b in 0..batch {
+            for c in 0..channels {
+                let group = b * groups + c / per_group;
+                let inv = 1.0 / (variance[group] + epsilon).sqrt();
+                let start = (b * channels + c) * spatial;
+                for i in start..start + spatial {
+                    let centered = input[i] - mean[group];
+                    let normalized = centered * inv;
+                    let affine = normalized * weight[c];
+                    output[i] = affine + bias[c];
+                }
+            }
+        }
+        Ok(output)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = epsilon;
+        Err(Error::Unsupported)
+    }
+}
+
+/// F32 RMS normalization staged as PyTorch-MPS runs it.
+///
+/// `shape` is the input shape; statistics reduce its last axis. Squares come
+/// from [`crate::kernel::powr_abs`] with exponent 2. The mean is an uncached
+/// graph: F32 placeholder of `shape`, `meanOfTensor` on the last axis, data
+/// feed. On the host, `inv = 1/sqrt(mean + eps)` (square root then
+/// reciprocal, never `rsqrt`), then `x * inv`, then `* weight` if given.
+pub fn rms_norm_f32(
+    input: &[f32],
+    weight: Option<&[f32]>,
+    shape: &[usize],
+    epsilon: f32,
+) -> Result<Vec<f32>> {
+    check_len("RMS input", input, shape)?;
+    let width = shape[shape.len() - 1];
+    if let Some(weight) = weight {
+        check_len("RMS weight", weight, &[width])?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let squares = crate::kernel::powr_abs(input, 2.0)?;
+        let means = imp::mean_last_axis(&squares, shape)?;
+        let mut output = crate::tensor::try_zeroed::<f32>(input.len())?;
+        for (row, (out, x)) in output
+            .chunks_exact_mut(width)
+            .zip(input.chunks_exact(width))
+            .enumerate()
+        {
+            let inv = 1.0 / (means[row] + epsilon).sqrt();
+            for c in 0..width {
+                let normalized = x[c] * inv;
+                out[c] = weight.map_or(normalized, |w| normalized * w[c]);
+            }
+        }
+        Ok(output)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = epsilon;
+        Err(Error::Unsupported)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::sync::LazyLock;
+
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2_foundation::NSNumber;
+    use objc2_metal_performance_shaders::MPSDataType;
+    use objc2_metal_performance_shaders_graph::{
+        MPSGraph, MPSGraphConvolution2DOpDescriptor, MPSGraphConvolution3DOpDescriptor,
+        MPSGraphPaddingStyle, MPSGraphTensor, MPSGraphTensorNamedDataLayout,
+    };
+
+    use super::{Bf16Linear, Convolution, Precision};
+    use crate::graph::{lock, CachedGraph};
+    use crate::tensor::{f32_bytes, f32_bytes_mut, try_zeroed, u16_bytes, u16_bytes_mut};
+    use crate::{
+        bf16, read_bytes, shape_array, tensor_data_from_buffer, tensor_data_from_nsdata, Context,
+        DataType, Error, GraphCache, Result, TensorData,
+    };
+
+    static GRAPHS: LazyLock<GraphCache> = LazyLock::new(|| GraphCache::new(256));
+
+    pub(super) fn require_macos_14() -> Result<()> {
+        if objc2::available!(macos = 14.0) {
+            Ok(())
+        } else {
+            Err(Error::OsTooOld("BF16 MPSGraph operations require macOS 14"))
+        }
+    }
+
+    impl Precision {
+        fn data_type(self) -> DataType {
+            match self {
+                Precision::F32 => DataType::F32,
+                Precision::Bf16 => DataType::BF16,
+            }
+        }
+    }
+
+    fn placeholder(
+        graph: &MPSGraph,
+        shape: &[usize],
+        data_type: DataType,
+    ) -> Retained<MPSGraphTensor> {
+        // SAFETY: a static placeholder on a live graph.
+        unsafe {
+            graph.placeholderWithShape_dataType_name(
+                Some(&shape_array(shape)),
+                data_type.mps(),
+                None,
+            )
+        }
+    }
+
+    fn axes(values: &[usize]) -> Retained<objc2_foundation::NSArray<NSNumber>> {
+        shape_array(values)
+    }
+
+    /// Narrow host F32 to BF16 directly into a shared buffer (buffer feed).
+    pub(super) fn bf16_buffer(
+        context: &Context,
+        values: &[f32],
+        shape: &[usize],
+    ) -> Result<Retained<TensorData>> {
+        tensor_data_from_buffer(context, DataType::BF16, shape, |bytes| {
+            for (chunk, &v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(values) {
+                *chunk = bf16::from_f32(v).to_ne_bytes();
+            }
+        })
+    }
+
+    /// Data feed in the given precision (narrowing on the host for BF16).
+    fn data_feed(
+        context: &Context,
+        values: &[f32],
+        shape: &[usize],
+        precision: Precision,
+    ) -> Result<Retained<TensorData>> {
+        match precision {
+            Precision::F32 => {
+                tensor_data_from_nsdata(context, DataType::F32, shape, f32_bytes(values))
+            }
+            Precision::Bf16 => {
+                let mut bits = try_zeroed::<u16>(values.len())?;
+                bf16::narrow_into(values, &mut bits);
+                tensor_data_from_nsdata(context, DataType::BF16, shape, u16_bytes(&bits))
+            }
+        }
+    }
+
+    fn read(data: &TensorData, count: usize, precision: Precision) -> Result<Vec<f32>> {
+        let mut values = try_zeroed::<f32>(count)?;
+        match precision {
+            Precision::F32 => read_bytes(data, DataType::F32, f32_bytes_mut(&mut values))?,
+            Precision::Bf16 => {
+                let mut bits = try_zeroed::<u16>(count)?;
+                read_bytes(data, DataType::BF16, u16_bytes_mut(&mut bits))?;
+                bf16::widen_into(&bits, &mut values);
+            }
+        }
+        Ok(values)
+    }
+
+    fn run_cached(
+        key: &str,
+        feeds: &[&TensorData],
+        build: impl FnOnce(&MPSGraph) -> Result<crate::graph::GraphIo>,
+    ) -> Result<Vec<Retained<TensorData>>> {
+        let context = Context::shared()?;
+        let entry = GRAPHS.get_or_build(key, build)?;
+        let graph = lock(&entry);
+        graph.run(context, feeds)
+    }
+
+    pub(super) fn linear_bf16(layer: &Bf16Linear, input: &[f32], m: usize) -> Result<Vec<f32>> {
+        let (n, k) = (layer.n, layer.k);
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let x = bf16_buffer(context, input, &[m, k])?;
+            let key = format!("linear.bf16:{m}:{n}:{k}");
+            let results = run_cached(&key, &[&x, &layer.weight, &layer.bias], |g| {
+                let xt = placeholder(g, &[m, k], DataType::BF16);
+                let wt = placeholder(g, &[n, k], DataType::BF16);
+                let bt = placeholder(g, &[n], DataType::BF16);
+                // SAFETY: tensors belong to this graph and shapes are compatible.
+                let y = unsafe {
+                    let transpose = g.transposeTensor_dimension_withDimension_name(&wt, 0, 1, None);
+                    let product = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &xt, &transpose, None,
+                    );
+                    g.additionWithPrimaryTensor_secondaryTensor_name(&product, &bt, None)
+                };
+                Ok((vec![xt, wt, bt], vec![y]))
+            })?;
+            read(&results[0], m * n, Precision::Bf16)
+        })
+    }
+
+    pub(super) fn linear_f32(
+        input: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<f32>> {
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let graph = CachedGraph::build(|g| {
+                let xt = placeholder(g, &[m, k], DataType::F32);
+                let wt = placeholder(g, &[n, k], DataType::F32);
+                let bt = placeholder(g, &[n], DataType::F32);
+                // SAFETY: tensors belong to this graph and shapes are compatible.
+                let y = unsafe {
+                    let transpose = g.transposeTensor_dimension_withDimension_name(&wt, 0, 1, None);
+                    let product = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &xt, &transpose, None,
+                    );
+                    g.additionWithPrimaryTensor_secondaryTensor_name(&product, &bt, None)
+                };
+                Ok((vec![xt, wt, bt], vec![y]))
+            })?;
+            let feeds = [
+                data_feed(context, input, &[m, k], Precision::F32)?,
+                data_feed(context, weight, &[n, k], Precision::F32)?,
+                data_feed(context, bias, &[n], Precision::F32)?,
+            ];
+            let results = graph.run(context, &[&feeds[0], &feeds[1], &feeds[2]])?;
+            read(&results[0], m * n, Precision::F32)
+        })
+    }
+
+    pub(super) fn lora_merge_bf16(
+        base: &[f32],
+        up: &[f32],
+        down: &[f32],
+        scale: f32,
+        n: usize,
+        k: usize,
+        rank: usize,
+    ) -> Result<Vec<f32>> {
+        require_macos_14()?;
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let feeds = [
+                data_feed(context, base, &[n, k], Precision::F32)?,
+                data_feed(context, up, &[n, rank], Precision::F32)?,
+                data_feed(context, down, &[rank, k], Precision::F32)?,
+            ];
+            let key = format!("lora.bf16:{n}:{k}:{rank}:{:08x}", scale.to_bits());
+            let results = run_cached(&key, &[&feeds[0], &feeds[1], &feeds[2]], |g| {
+                let b = placeholder(g, &[n, k], DataType::F32);
+                let u = placeholder(g, &[n, rank], DataType::F32);
+                let d = placeholder(g, &[rank, k], DataType::F32);
+                // SAFETY: tensors belong to this graph and shapes are compatible.
+                let y = unsafe {
+                    let factor =
+                        g.constantWithScalar_dataType(f64::from(scale), MPSDataType::Float32);
+                    let delta =
+                        g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(&u, &d, None);
+                    let delta = g.multiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &delta, &factor, None,
+                    );
+                    let sum = g.additionWithPrimaryTensor_secondaryTensor_name(&b, &delta, None);
+                    g.castTensor_toType_name(&sum, MPSDataType::BFloat16, None)
+                };
+                Ok((vec![b, u, d], vec![y]))
+            })?;
+            read(&results[0], n * k, Precision::Bf16)
+        })
+    }
+
+    pub(super) fn silu_bf16(input: &[f32], rows: usize, width: usize) -> Result<Vec<f32>> {
+        require_macos_14()?;
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let x = bf16_buffer(context, input, &[rows, width])?;
+            let key = format!("silu.bf16:{rows}:{width}");
+            let results = run_cached(&key, &[&x], |g| {
+                let xt = placeholder(g, &[rows, width], DataType::BF16);
+                // SAFETY: tensors belong to this graph.
+                let y = unsafe {
+                    let f = g.castTensor_toType_name(&xt, MPSDataType::Float32, None);
+                    let s = g.sigmoidWithTensor_name(&f, None);
+                    let p = g.multiplicationWithPrimaryTensor_secondaryTensor_name(&f, &s, None);
+                    g.castTensor_toType_name(&p, MPSDataType::BFloat16, None)
+                };
+                Ok((vec![xt], vec![y]))
+            })?;
+            read(&results[0], rows * width, Precision::Bf16)
+        })
+    }
+
+    pub(super) fn attention_bf16(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        heads: usize,
+        tokens: usize,
+        dim: usize,
+    ) -> Result<Vec<f32>> {
+        if !objc2::available!(macos = 15.0) {
+            return Err(Error::OsTooOld("staged BF16 attention requires macOS 15"));
+        }
+        let context = Context::shared()?;
+        let shape = [1, heads, tokens, dim];
+        autoreleasepool(|_| {
+            let feeds = [
+                bf16_buffer(context, q, &shape)?,
+                bf16_buffer(context, k, &shape)?,
+                bf16_buffer(context, v, &shape)?,
+            ];
+            let key = format!("attention.bf16:{tokens}:{heads}:{dim}");
+            let results = run_cached(&key, &[&feeds[0], &feeds[1], &feeds[2]], |g| {
+                let qt = placeholder(g, &shape, DataType::BF16);
+                let kt = placeholder(g, &shape, DataType::BF16);
+                let vt = placeholder(g, &shape, DataType::BF16);
+                let scale = f64::from((1.0 / (dim as f64).sqrt()) as f32);
+                // SAFETY: tensors belong to this graph and shapes are compatible.
+                let (out, probabilities) = unsafe {
+                    let kt_t = g.transposeTensor_dimension_withDimension_name(&kt, 2, 3, None);
+                    let scores = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &qt, &kt_t, None,
+                    );
+                    let scores = g.castTensor_toType_name(&scores, MPSDataType::Float32, None);
+                    let factor = g.constantWithScalar_dataType(scale, MPSDataType::Float32);
+                    let scores = g.multiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &scores, &factor, None,
+                    );
+                    let sm = g.softMaxWithTensor_axis_name(&scores, 3, None);
+                    let product = g
+                        .matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(&sm, &vt, None);
+                    (
+                        g.castTensor_toType_name(&product, MPSDataType::BFloat16, None),
+                        g.castTensor_toType_name(&sm, MPSDataType::BFloat16, None),
+                    )
+                };
+                Ok((vec![qt, kt, vt], vec![out, probabilities]))
+            })?;
+            read(&results[0], heads * tokens * dim, Precision::Bf16)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attention_single_head(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        batches: usize,
+        queries: usize,
+        keys: usize,
+        width: usize,
+        value_width: usize,
+        precision: Precision,
+    ) -> Result<Vec<f32>> {
+        let context = Context::shared()?;
+        let data_type = precision.data_type();
+        let (qs, ks, vs) = (
+            [batches, 1, queries, width],
+            [batches, 1, keys, width],
+            [batches, 1, keys, value_width],
+        );
+        autoreleasepool(|_| {
+            let graph = CachedGraph::build(|g| {
+                let qt = placeholder(g, &qs, data_type);
+                let kt = placeholder(g, &ks, data_type);
+                let vt = placeholder(g, &vs, data_type);
+                let one = shape_array(&[1]);
+                let scale = f64::from((1.0 / (width as f64).sqrt()) as f32);
+                // SAFETY: tensors belong to this graph and shapes are compatible.
+                let y = unsafe {
+                    let kt_t = g.transposeTensor_dimension_withDimension_name(&kt, 2, 3, None);
+                    let mut scores = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &qt, &kt_t, None,
+                    );
+                    if precision == Precision::F32 {
+                        let tiny = g.constantWithScalar_shape_dataType(
+                            f64::from(1e-20f32),
+                            &one,
+                            MPSDataType::Float32,
+                        );
+                        scores =
+                            g.additionWithPrimaryTensor_secondaryTensor_name(&scores, &tiny, None);
+                    }
+                    let scores = g.castTensor_toType_name(&scores, MPSDataType::Float32, None);
+                    let factor =
+                        g.constantWithScalar_shape_dataType(scale, &one, MPSDataType::Float32);
+                    let scores = g.multiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &scores, &factor, None,
+                    );
+                    let probabilities = g.softMaxWithTensor_axis_name(&scores, 3, None);
+                    let result = g.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &probabilities,
+                        &vt,
+                        None,
+                    );
+                    g.castTensor_toType_name(&result, data_type.mps(), None)
+                };
+                Ok((vec![qt, kt, vt], vec![y]))
+            })?;
+            let feeds = [
+                data_feed(context, q, &qs, precision)?,
+                data_feed(context, k, &ks, precision)?,
+                data_feed(context, v, &vs, precision)?,
+            ];
+            let results = graph.run(context, &[&feeds[0], &feeds[1], &feeds[2]])?;
+            read(&results[0], batches * queries * value_width, precision)
+        })
+    }
+
+    pub(super) fn convolution(
+        c: &Convolution<'_>,
+        [xs, ws, bs, ys]: [&[usize]; 4],
+        input: &[f32],
+        weight: &[f32],
+        bias: &[f32],
+        precision: Precision,
+    ) -> Result<Vec<f32>> {
+        let context = Context::shared()?;
+        let data_type = precision.data_type();
+        let rank = c.extent.len();
+        let (stride, pad) = (c.stride, c.padding);
+        autoreleasepool(|_| {
+            let graph = CachedGraph::build(|g| {
+                let xt = placeholder(g, xs, data_type);
+                let wt = placeholder(g, ws, data_type);
+                let bt = placeholder(g, bs, data_type);
+                // SAFETY: descriptors take plain integers; tensors belong to
+                // this graph and the layouts match the placeholder shapes.
+                let y = unsafe {
+                    let conv = if rank == 3 {
+                        let d = MPSGraphConvolution3DOpDescriptor::descriptorWithStrideInX_strideInY_strideInZ_dilationRateInX_dilationRateInY_dilationRateInZ_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingFront_paddingBack_paddingStyle_dataLayout_weightsLayout(
+                            stride[2], stride[1], stride[0], 1, 1, 1, 1,
+                            pad[2], pad[2], pad[1], pad[1], pad[0], pad[0],
+                            MPSGraphPaddingStyle::Explicit,
+                            MPSGraphTensorNamedDataLayout::NCDHW,
+                            MPSGraphTensorNamedDataLayout::OIDHW,
+                        )
+                        .ok_or_else(|| Error::Graph("convolution 3D descriptor".into()))?;
+                        g.convolution3DWithSourceTensor_weightsTensor_descriptor_name(
+                            &xt, &wt, &d, None,
+                        )
+                    } else {
+                        let (sy, py) = if rank == 1 {
+                            (1, 0)
+                        } else {
+                            (stride[0], pad[0])
+                        };
+                        let (sx, px) = (stride[rank - 1], pad[rank - 1]);
+                        let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
+                            sx, sy, 1, 1, 1, px, px, py, py,
+                            MPSGraphPaddingStyle::Explicit,
+                            MPSGraphTensorNamedDataLayout::NCHW,
+                            MPSGraphTensorNamedDataLayout::OIHW,
+                        )
+                        .ok_or_else(|| Error::Graph("convolution 2D descriptor".into()))?;
+                        g.convolution2DWithSourceTensor_weightsTensor_descriptor_name(
+                            &xt, &wt, &d, None,
+                        )
+                    };
+                    g.additionWithPrimaryTensor_secondaryTensor_name(&conv, &bt, None)
+                };
+                Ok((vec![xt, wt, bt], vec![y]))
+            })?;
+            // SAFETY: shape is a plain getter on a graph tensor.
+            let actual: Option<Vec<usize>> = unsafe { graph.outputs[0].shape() }
+                .map(|s| s.iter().map(|n| n.as_usize()).collect());
+            if actual.as_deref() != Some(ys) {
+                return Err(Error::Graph(format!(
+                    "convolution result shape {actual:?}, expected {ys:?}"
+                )));
+            }
+            let feeds = [
+                data_feed(context, input, xs, precision)?,
+                data_feed(context, weight, ws, precision)?,
+                data_feed(context, bias, bs, precision)?,
+            ];
+            let results = graph.run(context, &[&feeds[0], &feeds[1], &feeds[2]])?;
+            read(&results[0], ys.iter().product(), precision)
+        })
+    }
+
+    pub(super) fn group_moments(input: &[f32], shape: &[usize; 4]) -> Result<(Vec<f32>, Vec<f32>)> {
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let graph = CachedGraph::build(|g| {
+                let x = placeholder(g, shape, DataType::F32);
+                let axes = axes(&[2, 3]);
+                // SAFETY: tensors belong to this graph; axes are in range.
+                let (mean, variance) = unsafe {
+                    (
+                        g.meanOfTensor_axes_name(&x, &axes, None),
+                        g.varianceOfTensor_axes_name(&x, &axes, None),
+                    )
+                };
+                Ok((vec![x], vec![mean, variance]))
+            })?;
+            let feed = data_feed(context, input, shape, Precision::F32)?;
+            let groups = shape[0] * shape[1];
+            let mean = graph.run_targets(context, &[&feed], &[0])?;
+            let variance = graph.run_targets(context, &[&feed], &[1])?;
+            Ok((
+                read(&mean[0], groups, Precision::F32)?,
+                read(&variance[0], groups, Precision::F32)?,
+            ))
+        })
+    }
+
+    pub(super) fn mean_last_axis(values: &[f32], shape: &[usize]) -> Result<Vec<f32>> {
+        let context = Context::shared()?;
+        let last = shape.len() - 1;
+        autoreleasepool(|_| {
+            let graph = CachedGraph::build(|g| {
+                let x = placeholder(g, shape, DataType::F32);
+                // SAFETY: the axis is in range for this placeholder.
+                let mean = unsafe { g.meanOfTensor_axes_name(&x, &axes(&[last]), None) };
+                Ok((vec![x], vec![mean]))
+            })?;
+            let feed = data_feed(context, values, shape, Precision::F32)?;
+            let results = graph.run(context, &[&feed])?;
+            read(&results[0], shape[..last].iter().product(), Precision::F32)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convolution_geometry() {
+        let c = Convolution {
+            batch: 1,
+            in_channels: 3,
+            out_channels: 8,
+            extent: &[5, 32, 32],
+            kernel: &[3, 3, 3],
+            stride: &[1, 2, 2],
+            padding: &[0, 1, 1],
+        };
+        assert_eq!(c.output_extent().unwrap(), vec![3, 16, 16]);
+        let [x, w, b, y] = c.shapes().unwrap();
+        assert_eq!(x, [1, 3, 5, 32, 32]);
+        assert_eq!(w, [8, 3, 3, 3, 3]);
+        assert_eq!(b, [1, 8, 1, 1, 1]);
+        assert_eq!(y, [1, 8, 3, 16, 16]);
+        let one = Convolution {
+            extent: &[7],
+            kernel: &[3],
+            stride: &[1],
+            padding: &[1],
+            ..c
+        };
+        let [x, _, b, y] = one.shapes().unwrap();
+        assert_eq!(
+            (x, b, y),
+            (vec![1, 3, 1, 7], vec![1, 8, 1, 1], vec![1, 8, 1, 7])
+        );
+        assert!(Convolution {
+            kernel: &[40, 3, 3],
+            ..c
+        }
+        .output_extent()
+        .is_err());
+        assert!(Convolution {
+            stride: &[0, 1, 1],
+            ..c
+        }
+        .output_extent()
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_mismatched_lengths() {
+        assert!(linear_f32(&[0.; 3], &[0.; 4], &[0.; 2], 2, 2, 2).is_err());
+        assert!(group_norm_f32(&[0.; 8], &[0.; 4], &[0.; 4], 1, 4, 2, 3, 1e-6).is_err());
+        assert!(rms_norm_f32(&[0.; 8], Some(&[0.; 3]), &[2, 4], 1e-5).is_err());
+    }
+}

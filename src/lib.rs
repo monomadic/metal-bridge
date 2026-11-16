@@ -12,6 +12,10 @@
 //! * [`bf16`]: F32 ↔ BF16 bit conversions with the rounding PyTorch uses.
 //! * [`random`]: PyTorch's MPS Philox generator contract (normal draws and
 //!   random-key permutations).
+//! * [`ops`]: graph operations (linear, LoRA merge, SiLU, staged attention,
+//!   convolution, group and RMS normalization).
+//! * [`kernel`]: element-wise Metal kernels where PyTorch's arithmetic has no
+//!   MPSGraph equivalent (BF16 power, precise SiLU and exponential, rotary).
 //!
 //! Every operation here documents the exact MPSGraph calls it makes. Changing
 //! any of them changes output bits, so consumers re-prove bit-identity before
@@ -21,6 +25,8 @@
 //! every GPU operation returns [`Error::Unsupported`].
 
 pub mod bf16;
+pub mod kernel;
+pub mod ops;
 pub mod random;
 
 #[cfg(target_os = "macos")]
@@ -35,7 +41,10 @@ pub use device::Context;
 #[cfg(target_os = "macos")]
 pub use graph::{CachedGraph, GraphCache};
 #[cfg(target_os = "macos")]
-pub use tensor::{read_bytes, shape_array, tensor_data_from_bytes, TensorData};
+pub use tensor::{
+    read_bytes, shape_array, tensor_data_from_buffer, tensor_data_from_bytes,
+    tensor_data_from_nsdata, TensorData,
+};
 
 /// Re-exported Apple bindings so consumers build graphs against the same
 /// versions this crate links.

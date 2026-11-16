@@ -65,6 +65,42 @@ pub fn normal_bf16_f32(seed: u64, draw_index: u64, shape: &[usize]) -> Result<Ve
     Ok(bits.into_iter().map(crate::bf16::to_f32).collect())
 }
 
+/// Largest element count [`normal_from_state`] accepts.
+pub const MAX_STATE_ELEMENTS: usize = 67_108_864;
+
+/// Standard normal draws for an explicit seven-word state, returned widened
+/// to F32 (BF16 draws widen losslessly).
+///
+/// Graph: Int32 `[7]` placeholder → `randomTensorWithShape:descriptor:
+/// stateTensor:` with a Normal descriptor of the given precision (mean 0,
+/// standard deviation 1). Unlike [`normal_bf16`], the state is an `NSData`
+/// feed (`initWithDevice:data:shape:dataType:`). `shape` has rank 0–4; a
+/// caller with more axes passes the flattened `[count]`, which draws the same
+/// row-major stream. BF16 needs macOS 14.
+pub fn normal_from_state(
+    state: &[u32; 7],
+    shape: &[usize],
+    precision: crate::ops::Precision,
+) -> Result<Vec<f32>> {
+    if shape.len() > 4 {
+        return Err(Error::InvalidShape(format!("rank {} above 4", shape.len())));
+    }
+    let count = if shape.is_empty() {
+        1
+    } else {
+        crate::element_count(shape, 4, MAX_STATE_ELEMENTS)?
+    };
+    #[cfg(target_os = "macos")]
+    {
+        imp::normal_from_state(state, shape, count, precision)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, count, precision);
+        Err(Error::Unsupported)
+    }
+}
+
 /// PyTorch MPS `randperm`: argsort of uniform Int32 keys.
 ///
 /// Graph: Int32 `[7]` placeholder → `randomTensorWithShape:descriptor:
@@ -105,9 +141,11 @@ mod imp {
 
     use super::state;
     use crate::graph::{lock, GraphIo};
+    use crate::ops::Precision;
+    use crate::tensor::{f32_bytes_mut, try_zeroed};
     use crate::{
-        read_bytes, shape_array, tensor_data_from_bytes, Context, DataType, Error, GraphCache,
-        Result,
+        read_bytes, shape_array, tensor_data_from_bytes, tensor_data_from_nsdata, Context,
+        DataType, Error, GraphCache, Result,
     };
 
     static GRAPHS: LazyLock<GraphCache> = LazyLock::new(|| GraphCache::new(64));
@@ -182,15 +220,6 @@ mod imp {
         })
     }
 
-    fn try_zeroed<T: Clone + Default>(count: usize) -> Result<Vec<T>> {
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(count)
-            .map_err(|e| Error::Allocation(e.to_string()))?;
-        values.resize(count, T::default());
-        Ok(values)
-    }
-
     pub(super) fn normal_bf16(
         seed: u64,
         draw_index: u64,
@@ -223,6 +252,55 @@ mod imp {
             },
         )?;
         Ok(bits)
+    }
+
+    pub(super) fn normal_from_state(
+        state: &[u32; 7],
+        shape: &[usize],
+        count: usize,
+        precision: Precision,
+    ) -> Result<Vec<f32>> {
+        let data_type = match precision {
+            Precision::F32 => DataType::F32,
+            Precision::Bf16 => {
+                require_macos_14()?;
+                DataType::BF16
+            }
+        };
+        let context = Context::shared()?;
+        let key = format!("random.normal.state:{data_type:?}:{shape:?}");
+        autoreleasepool(|_| {
+            let entry = GRAPHS.get_or_build(&key, |graph| {
+                let placeholder = state_placeholder(graph);
+                // SAFETY: plain descriptor construction and property setters.
+                let descriptor = unsafe {
+                    let d = MPSGraphRandomOpDescriptor::descriptorWithDistribution_dataType(
+                        MPSGraphRandomDistribution::Normal,
+                        data_type.mps(),
+                    )
+                    .ok_or_else(|| Error::Graph("normal descriptor".into()))?;
+                    d.setMean(0.0);
+                    d.setStandardDeviation(1.0);
+                    d
+                };
+                let random = random_tensor(graph, shape, &descriptor, &placeholder)?;
+                Ok((vec![placeholder], vec![random]))
+            })?;
+            let graph = lock(&entry);
+            let words: Vec<u8> = state.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            let feed = tensor_data_from_nsdata(context, DataType::I32, &[7], &words)?;
+            let results = graph.run(context, &[&feed])?;
+            let mut values = try_zeroed::<f32>(count)?;
+            match data_type {
+                DataType::BF16 => {
+                    let mut bits = try_zeroed::<u16>(count)?;
+                    read_bytes(&results[0], DataType::BF16, bytemuck_u16(&mut bits))?;
+                    crate::bf16::widen_into(&bits, &mut values);
+                }
+                _ => read_bytes(&results[0], DataType::F32, f32_bytes_mut(&mut values))?,
+            }
+            Ok(values)
+        })
     }
 
     pub(super) fn permutation(seed: u64, draw_index: u64, count: usize) -> Result<Vec<u32>> {

@@ -30,6 +30,37 @@ impl CachedGraph {
         context: &Context,
         feeds: &[&MPSGraphTensorData],
     ) -> Result<Vec<Retained<MPSGraphTensorData>>> {
+        let all: Vec<usize> = (0..self.outputs.len()).collect();
+        self.run_targets(context, feeds, &all)
+    }
+
+    /// Build a graph that is not cached, for operations whose source bridges
+    /// built a fresh graph per call.
+    pub fn build(build: impl FnOnce(&MPSGraph) -> Result<GraphIo>) -> Result<Self> {
+        // SAFETY: MPSGraph's designated initializer takes no arguments.
+        let graph = unsafe { MPSGraph::new() };
+        let (inputs, outputs) = build(&graph)?;
+        Ok(Self {
+            graph,
+            inputs,
+            outputs,
+        })
+    }
+
+    /// Like [`CachedGraph::run`], but targets only the listed outputs, in that
+    /// order. MPSGraph compiles one executable per target set, so running a
+    /// subset is a different execution from running every output.
+    pub fn run_targets(
+        &self,
+        context: &Context,
+        feeds: &[&MPSGraphTensorData],
+        targets: &[usize],
+    ) -> Result<Vec<Retained<MPSGraphTensorData>>> {
+        if targets.is_empty() || targets.iter().any(|&t| t >= self.outputs.len()) {
+            return Err(Error::Graph(format!("invalid targets {targets:?}")));
+        }
+        let selected: Vec<Retained<MPSGraphTensor>> =
+            targets.iter().map(|&t| self.outputs[t].clone()).collect();
         if feeds.len() != self.inputs.len() {
             return Err(Error::Graph(format!(
                 "{} feeds for {} placeholders",
@@ -39,7 +70,7 @@ impl CachedGraph {
         }
         let keys: Vec<&MPSGraphTensor> = self.inputs.iter().map(|t| &**t).collect();
         let feed_dictionary = NSDictionary::from_slices(&keys, feeds);
-        let targets = NSArray::from_retained_slice(&self.outputs);
+        let target_array = NSArray::from_retained_slice(&selected);
         // SAFETY: placeholders and targets belong to this graph and every feed
         // was created for the placeholder it is paired with.
         let results = unsafe {
@@ -47,11 +78,11 @@ impl CachedGraph {
                 .runWithMTLCommandQueue_feeds_targetTensors_targetOperations(
                     context.queue(),
                     &feed_dictionary,
-                    &targets,
+                    &target_array,
                     None,
                 )
         };
-        self.outputs
+        selected
             .iter()
             .map(|tensor| {
                 results
