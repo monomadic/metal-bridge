@@ -407,6 +407,29 @@ pub fn group_norm_f32(
     }
 }
 
+/// `Tensor.mean(-1)` of a BF16 tensor as PyTorch-MPS reduces it.
+///
+/// Cached graph over a BF16 placeholder of `shape`: `meanOfTensor` on the
+/// last axis, result kept BF16. Buffer feed. Returns one value per leading
+/// index. MPSGraph picks its reduction by tensor size (a `[n, 128]` mean sums
+/// in a different order from `n = 1160` up than at `n = 400`), so pass the
+/// shape the reference reduces, not a slice of it: the order decides BF16 ties
+/// that an exact host mean rounds the other way.
+pub fn mean_bf16(values: &[f32], shape: &[usize]) -> Result<Vec<f32>> {
+    check_len("mean input", values, shape)?;
+    if shape.is_empty() {
+        return Err(Error::InvalidShape("mean needs at least one axis".into()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        imp::mean_bf16(values, shape)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
 /// F32 RMS normalization staged as PyTorch-MPS runs it.
 ///
 /// `shape` is the input shape; statistics reduce its last axis. Squares come
@@ -1215,6 +1238,26 @@ mod imp {
                 read(&mean[0], groups, Precision::F32)?,
                 read(&variance[0], groups, Precision::F32)?,
             ))
+        })
+    }
+
+    pub(super) fn mean_bf16(values: &[f32], shape: &[usize]) -> Result<Vec<f32>> {
+        let context = Context::shared()?;
+        let last = shape.len() - 1;
+        autoreleasepool(|_| {
+            let x = bf16_buffer(context, values, shape)?;
+            run_cached(
+                &format!("mean.bf16:{shape:?}"),
+                &[&x],
+                |g| {
+                    let xt = placeholder(g, shape, DataType::BF16);
+                    // SAFETY: the last axis is in range for this placeholder.
+                    let mean = unsafe { g.meanOfTensor_axes_name(&xt, &axes(&[last]), None) };
+                    Ok((vec![xt], vec![mean]))
+                },
+                shape[..last].iter().product(),
+                Precision::Bf16,
+            )
         })
     }
 
