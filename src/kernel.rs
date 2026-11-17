@@ -41,7 +41,7 @@ pub fn powr_abs_bf16(input: &[f32], exponent: f32) -> Result<Vec<f32>> {
         &format!("{HEADER}{SOURCE}"),
         "powr_abs_bf16",
         input,
-        &exponent.to_ne_bytes(),
+        Some(&exponent.to_ne_bytes()),
         input.len(),
         32,
     )
@@ -56,7 +56,7 @@ pub fn powr_abs(input: &[f32], exponent: f32) -> Result<Vec<f32>> {
         &format!("{HEADER}{SOURCE}"),
         "powr_abs",
         input,
-        &exponent.to_ne_bytes(),
+        Some(&exponent.to_ne_bytes()),
         input.len(),
         32,
     )
@@ -71,10 +71,53 @@ pub fn silu_precise(input: &[f32]) -> Result<Vec<f32>> {
         &format!("{HEADER}{SOURCE}"),
         "silu_precise",
         input,
-        &(input.len() as u32).to_ne_bytes(),
+        Some(&(input.len() as u32).to_ne_bytes()),
         input.len(),
         64,
     )
+}
+
+/// Sinusoidal embedding of `input`, rounded to BF16 in the kernel (ties to
+/// even) and returned widened.
+///
+/// Element `i` computes `angle = scale * exp((log_base * x[i]) / divisor)`
+/// with the non-precise `exp`, then `sin(angle)` for `i < half` and
+/// `cos(angle)` otherwise. The constants are compiled in as F32 literals.
+/// With `log_base = -ln(10000)` (as F32), `divisor = half = 128` and
+/// `scale = t`, this is a diffusion timestep embedding at time `t` for
+/// frequency indices `x`. Default contraction, threadgroups of 32, no
+/// bounds check.
+pub fn sinusoidal_bf16(
+    input: &[f32],
+    log_base: f32,
+    divisor: f32,
+    scale: f32,
+    half: u32,
+) -> Result<Vec<f32>> {
+    check_count(input.len())?;
+    for value in [log_base, divisor, scale] {
+        if !value.is_finite() {
+            return Err(Error::InvalidShape(format!("non-finite constant {value}")));
+        }
+    }
+    let source = format!(
+        "{HEADER}kernel void sinusoidal_bf16(device const float*x [[buffer(0)]],device float*y [[buffer(1)]],uint i [[thread_position_in_grid]]){{float exponent=({}*x[i])/{};float angle={}*exp(exponent);float value=i<{half}?sin(angle):cos(angle);uint b=as_type<uint>(value);b+=0x7fff+((b>>16)&1);y[i]=as_type<float>(b&0xffff0000);}}",
+        literal(log_base),
+        literal(divisor),
+        literal(scale),
+    );
+    imp::unary(&source, "sinusoidal_bf16", input, None, input.len(), 32)
+}
+
+/// A Metal F32 literal that parses to exactly `value`.
+fn literal(value: f32) -> String {
+    // `{:?}` prints the shortest decimal that round-trips to the same f32.
+    let text = format!("{value:?}");
+    if text.contains(['.', 'e', 'E']) {
+        format!("{text}f")
+    } else {
+        format!("{text}.f")
+    }
 }
 
 /// `precise::exp(0.5f * x)` in F32 (a standard deviation from a log
@@ -86,7 +129,7 @@ pub fn exp_half_precise(input: &[f32]) -> Result<Vec<f32>> {
         &format!("{HEADER}{SOURCE}"),
         "exp_half_precise",
         input,
-        &(input.len() as u32).to_ne_bytes(),
+        Some(&(input.len() as u32).to_ne_bytes()),
         input.len(),
         64,
     )
@@ -150,7 +193,7 @@ mod imp {
         _: &str,
         _: &str,
         input: &[f32],
-        _: &[u8],
+        _: Option<&[u8]>,
         _: usize,
         _: usize,
     ) -> Result<Vec<f32>> {
@@ -205,7 +248,8 @@ mod imp {
 
     fn pipeline(context: &Context, source: &str, function: &str) -> Result<Pipeline> {
         let mut map = PIPELINES.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(found) = map.get(source) {
+        let key = format!("{function}\n{source}");
+        if let Some(found) = map.get(&key) {
             return Ok(found.clone());
         }
         let options = MTLCompileOptions::new();
@@ -222,7 +266,7 @@ mod imp {
             .device()
             .newComputePipelineStateWithFunction_error(&function)
             .map_err(|e| Error::Graph(format!("Metal pipeline: {e}")))?;
-        map.insert(source.to_owned(), state.clone());
+        map.insert(key, state.clone());
         Ok(state)
     }
 
@@ -317,12 +361,13 @@ mod imp {
         Ok(values)
     }
 
-    /// One input buffer, one output buffer of the same length, one constant.
+    /// One input buffer, one output buffer of the same length, and an
+    /// optional constant at index 2.
     pub(super) fn unary(
         source: &str,
         function: &str,
         input: &[f32],
-        constant: &[u8],
+        constant: Option<&[u8]>,
         threads: usize,
         group: usize,
     ) -> Result<Vec<f32>> {
@@ -337,11 +382,10 @@ mod imp {
                 context,
                 source,
                 function,
-                &[
-                    Argument::Buffer(&x),
-                    Argument::Buffer(&y),
-                    Argument::Bytes(constant),
-                ],
+                &[Argument::Buffer(&x), Argument::Buffer(&y)]
+                    .into_iter()
+                    .chain(constant.map(Argument::Bytes))
+                    .collect::<Vec<_>>(),
                 threads,
                 group,
             )?;
@@ -386,6 +430,16 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_round_trip() {
+        for value in [-9.210_340_5_f32, 128.0, 1000.0, 1e-20, 0.1] {
+            let text = literal(value);
+            let parsed: f32 = text.trim_end_matches('f').parse().unwrap();
+            assert_eq!(parsed.to_bits(), value.to_bits(), "{text}");
+        }
+        assert_eq!(literal(128.0), "128.0f");
+    }
 
     #[test]
     fn rope_rejects_bad_shapes() {

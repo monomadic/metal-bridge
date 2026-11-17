@@ -450,6 +450,164 @@ pub fn rms_norm_f32(
     }
 }
 
+/// Geometry of a [`Conv2d`]: batch 1… `batch`, explicit symmetric padding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv2dInput {
+    pub batch: usize,
+    pub height: usize,
+    pub width: usize,
+    /// `[y, x]`.
+    pub stride: [usize; 2],
+    /// `[y, x]`, applied on both sides.
+    pub padding: [usize; 2],
+}
+
+/// A 2-D convolution (groups 1, dilation 1) whose weight `[out, in, kh, kw]`
+/// and bias `[out]` stay on the device.
+///
+/// [`Conv2d::apply`] runs a cached graph: placeholders `x [batch, in, h, w]`,
+/// `w [out, in, kh, kw]` and `b [1, out, 1, 1]` in the layer's precision,
+/// `convolution2D` (NCHW/OIHW, explicit padding), `addition` of the bias.
+/// Every operand is a buffer feed; the output stays in the layer's precision.
+pub struct Conv2d {
+    shape: [usize; 4],
+    precision: Precision,
+    #[cfg(target_os = "macos")]
+    weight: objc2::rc::Retained<crate::TensorData>,
+    #[cfg(target_os = "macos")]
+    bias: objc2::rc::Retained<crate::TensorData>,
+}
+
+// SAFETY: the held tensor data are immutable after creation and only read by
+// graph runs.
+unsafe impl Send for Conv2d {}
+unsafe impl Sync for Conv2d {}
+
+impl Conv2d {
+    /// Upload (narrowing for BF16) the weight `[out, in, kh, kw]` and bias.
+    pub fn new(
+        weight: &[f32],
+        bias: &[f32],
+        shape: [usize; 4],
+        precision: Precision,
+    ) -> Result<Self> {
+        check_len("convolution weight", weight, &shape)?;
+        check_len("convolution bias", bias, &[shape[0]])?;
+        #[cfg(target_os = "macos")]
+        {
+            let context = crate::Context::shared()?;
+            objc2::rc::autoreleasepool(|_| {
+                Ok(Self {
+                    shape,
+                    precision,
+                    weight: imp::buffer_feed(context, weight, &shape, precision)?,
+                    bias: imp::buffer_feed(context, bias, &[1, shape[0], 1, 1], precision)?,
+                })
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (shape, precision);
+            Err(Error::Unsupported)
+        }
+    }
+
+    /// Output `[height, width]` for an input geometry.
+    pub fn output_extent(&self, input: &Conv2dInput) -> Result<[usize; 2]> {
+        let [_, _, kh, kw] = self.shape;
+        let mut out = [0; 2];
+        for (i, (extent, kernel)) in [(input.height, kh), (input.width, kw)]
+            .into_iter()
+            .enumerate()
+        {
+            let padded = input.padding[i]
+                .checked_mul(2)
+                .and_then(|p| p.checked_add(extent))
+                .filter(|&p| p >= kernel && input.stride[i] > 0)
+                .ok_or_else(|| Error::InvalidShape(format!("convolution {input:?}")))?;
+            out[i] = (padded - kernel) / input.stride[i] + 1;
+        }
+        Ok(out)
+    }
+
+    /// `[batch, in, h, w]` → `[batch, out, oh, ow]`.
+    pub fn apply(&self, input: &[f32], geometry: &Conv2dInput) -> Result<Vec<f32>> {
+        let [co, ci, _, _] = self.shape;
+        let x = [geometry.batch, ci, geometry.height, geometry.width];
+        check_len("convolution input", input, &x)?;
+        let [oh, ow] = self.output_extent(geometry)?;
+        count(&[geometry.batch, co, oh, ow])?;
+        #[cfg(target_os = "macos")]
+        {
+            imp::conv2d(self, input, geometry, [oh, ow])
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(Error::Unsupported)
+        }
+    }
+}
+
+/// Mean and variance (population) of `input` over `axes`, from one cached
+/// graph run that targets both: placeholder of `shape` in `precision`,
+/// `meanOfTensor` and `varianceOfTensor` on the same axes. Buffer feed.
+/// Returns the reduced values in row-major order of the kept axes.
+pub fn moments(
+    input: &[f32],
+    shape: &[usize],
+    axes: &[usize],
+    precision: Precision,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    check_len("moments input", input, shape)?;
+    if axes.is_empty() || axes.iter().any(|&a| a >= shape.len()) || !axes.is_sorted_by(|a, b| a < b)
+    {
+        return Err(Error::InvalidShape(format!("axes {axes:?} of {shape:?}")));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        imp::moments(input, shape, axes, precision)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = precision;
+        Err(Error::Unsupported)
+    }
+}
+
+/// Average pooling of one `[height, width]` plane to `[out_height,
+/// out_width]` when both extents divide exactly (PyTorch's adaptive average
+/// pool reduces to this). Uncached graph: `[1, 1, h, w]` placeholder,
+/// `avgPooling2D` with kernel = stride = `h/oh × w/ow`, explicit padding
+/// style, NCHW, `includeZeroPadToAverage = NO`. Data feed.
+pub fn avg_pool2d(
+    input: &[f32],
+    height: usize,
+    width: usize,
+    out_height: usize,
+    out_width: usize,
+    precision: Precision,
+) -> Result<Vec<f32>> {
+    check_len("pool input", input, &[height, width])?;
+    if out_height == 0
+        || out_width == 0
+        || !height.is_multiple_of(out_height)
+        || !width.is_multiple_of(out_width)
+    {
+        return Err(Error::InvalidShape(format!(
+            "{height}x{width} does not pool evenly to {out_height}x{out_width}"
+        )));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        imp::avg_pool2d(input, height, width, out_height, out_width, precision)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = precision;
+        Err(Error::Unsupported)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::sync::LazyLock;
@@ -459,10 +617,11 @@ mod imp {
     use objc2_metal_performance_shaders::MPSDataType;
     use objc2_metal_performance_shaders_graph::{
         MPSGraph, MPSGraphConvolution2DOpDescriptor, MPSGraphConvolution3DOpDescriptor,
-        MPSGraphPaddingStyle, MPSGraphTensor, MPSGraphTensorNamedDataLayout,
+        MPSGraphPaddingStyle, MPSGraphPooling2DOpDescriptor, MPSGraphTensor,
+        MPSGraphTensorNamedDataLayout,
     };
 
-    use super::{Bf16Linear, Convolution, Precision};
+    use super::{Bf16Linear, Conv2d, Conv2dInput, Convolution, Precision};
     use crate::graph::{lock, CachedGraph};
     use crate::tensor::{f32_bytes, f32_bytes_mut, try_zeroed, u16_bytes, u16_bytes_mut};
     use crate::{
@@ -895,6 +1054,141 @@ mod imp {
             ];
             let results = graph.run(context, &[&feeds[0], &feeds[1], &feeds[2]])?;
             read(&results[0], ys.iter().product(), precision)
+        })
+    }
+
+    /// Buffer feed in the given precision (narrowing on the host for BF16).
+    pub(super) fn buffer_feed(
+        context: &Context,
+        values: &[f32],
+        shape: &[usize],
+        precision: Precision,
+    ) -> Result<Retained<TensorData>> {
+        match precision {
+            Precision::Bf16 => bf16_buffer(context, values, shape),
+            Precision::F32 => tensor_data_from_buffer(context, DataType::F32, shape, |bytes| {
+                bytes.copy_from_slice(f32_bytes(values))
+            }),
+        }
+    }
+
+    pub(super) fn conv2d(
+        layer: &Conv2d,
+        input: &[f32],
+        geometry: &Conv2dInput,
+        [oh, ow]: [usize; 2],
+    ) -> Result<Vec<f32>> {
+        let [co, ci, kh, kw] = layer.shape;
+        let precision = layer.precision;
+        let data_type = precision.data_type();
+        let xs = [geometry.batch, ci, geometry.height, geometry.width];
+        let ([sy, sx], [py, px]) = (geometry.stride, geometry.padding);
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let x = buffer_feed(context, input, &xs, precision)?;
+            let key = format!(
+                "conv2d:{xs:?}:{:?}:{sy}:{sx}:{py}:{px}:{data_type:?}",
+                layer.shape
+            );
+            run_cached(
+                &key,
+                &[&x, &layer.weight, &layer.bias],
+                |g| {
+                    let xt = placeholder(g, &xs, data_type);
+                    let wt = placeholder(g, &[co, ci, kh, kw], data_type);
+                    let bt = placeholder(g, &[1, co, 1, 1], data_type);
+                    // SAFETY: the descriptor takes plain integers; tensors
+                    // belong to this graph and match the NCHW/OIHW layouts.
+                    let y = unsafe {
+                        let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
+                            sx, sy, 1, 1, 1, px, px, py, py,
+                            MPSGraphPaddingStyle::Explicit,
+                            MPSGraphTensorNamedDataLayout::NCHW,
+                            MPSGraphTensorNamedDataLayout::OIHW,
+                        )
+                        .ok_or_else(|| Error::Graph("convolution 2D descriptor".into()))?;
+                        let conv = g.convolution2DWithSourceTensor_weightsTensor_descriptor_name(
+                            &xt, &wt, &d, None,
+                        );
+                        g.additionWithPrimaryTensor_secondaryTensor_name(&conv, &bt, None)
+                    };
+                    Ok((vec![xt, wt, bt], vec![y]))
+                },
+                geometry.batch * co * oh * ow,
+                precision,
+            )
+        })
+    }
+
+    pub(super) fn moments(
+        input: &[f32],
+        shape: &[usize],
+        axes: &[usize],
+        precision: Precision,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let data_type = precision.data_type();
+        let kept: usize = (0..shape.len())
+            .filter(|i| !axes.contains(i))
+            .map(|i| shape[i])
+            .product();
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let x = buffer_feed(context, input, shape, precision)?;
+            let key = format!("moments:{shape:?}:{axes:?}:{data_type:?}");
+            let entry = GRAPHS.get_or_build(&key, |g| {
+                let xt = placeholder(g, shape, data_type);
+                let reduce = shape_array(axes);
+                // SAFETY: tensors belong to this graph; axes are in range.
+                let (mean, variance) = unsafe {
+                    (
+                        g.meanOfTensor_axes_name(&xt, &reduce, None),
+                        g.varianceOfTensor_axes_name(&xt, &reduce, None),
+                    )
+                };
+                Ok((vec![xt], vec![mean, variance]))
+            })?;
+            let graph = lock(&entry);
+            let results = graph.run(context, &[&x])?;
+            Ok((
+                read(&results[0], kept, precision)?,
+                read(&results[1], kept, precision)?,
+            ))
+        })
+    }
+
+    pub(super) fn avg_pool2d(
+        input: &[f32],
+        h: usize,
+        w: usize,
+        oh: usize,
+        ow: usize,
+        precision: Precision,
+    ) -> Result<Vec<f32>> {
+        let context = Context::shared()?;
+        let data_type = precision.data_type();
+        autoreleasepool(|_| {
+            let graph = CachedGraph::build(|g| {
+                let x = placeholder(g, &[1, 1, h, w], data_type);
+                // SAFETY: the descriptor takes plain integers; the tensor
+                // belongs to this graph.
+                let y = unsafe {
+                    let d = MPSGraphPooling2DOpDescriptor::descriptorWithKernelWidth_kernelHeight_strideInX_strideInY_paddingStyle_dataLayout(
+                        w / ow,
+                        h / oh,
+                        w / ow,
+                        h / oh,
+                        MPSGraphPaddingStyle::Explicit,
+                        MPSGraphTensorNamedDataLayout::NCHW,
+                    )
+                    .ok_or_else(|| Error::Graph("pooling descriptor".into()))?;
+                    d.setIncludeZeroPadToAverage(false);
+                    g.avgPooling2DWithSourceTensor_descriptor_name(&x, &d, None)
+                };
+                Ok((vec![x], vec![y]))
+            })?;
+            let feed = data_feed(context, input, &[1, 1, h, w], precision)?;
+            let results = graph.run(context, &[&feed])?;
+            read(&results[0], oh * ow, precision)
         })
     }
 
