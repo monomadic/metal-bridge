@@ -91,6 +91,12 @@ as the RNG move:
 5. Rerun the model validators.
 6. Delete the `.m` code in a separate commit.
 
+Caching counts too. Keep a graph uncached when the bridge it replaces built
+it per call: caching seedvr2's LoRA-merge graph kept its large intermediates
+resident, and Super Focus's 1440×1440 decode then diverged in 3 of 15 runs
+until it was built per call again. Read a cached graph's results while
+holding it.
+
 Feed paths count as part of the graph. `initWithDevice:data:`,
 `initWithMTLBuffer:` and `MPSNDArray` feeds are different code paths, so
 re-prove identity when a port changes which one it uses.
