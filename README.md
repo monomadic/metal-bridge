@@ -44,6 +44,10 @@ afterwards.
 | `ops::rms_norm_f32` | `powr` squares, graph mean over the last axis, then host sqrt and reciprocal (never `rsqrt`). |
 | `kernel::{powr_abs_bf16, powr_abs}` | `powr(abs(x), e)` with a runtime exponent (a literal square folds to `x*x`), optionally rounded to BF16 in the kernel. |
 | `kernel::{silu_precise, exp_half_precise}` | `x / (1 + exp(-x))` and `exp(0.5x)` with `precise::exp`, contraction off. |
+| `ops::{Conv2d, Conv2dInput}` | 2-D convolution with buffer-fed weights kept on the device (BF16 or F32); cached graph. |
+| `ops::moments` | Mean and variance over given axes from one cached run targeting both, buffer feed, F32 or BF16. |
+| `ops::avg_pool2d` | Average pool of one plane when the output divides the input exactly (PyTorch's adaptive pool then reduces to this). |
+| `kernel::sinusoidal_bf16` | `scale * exp(log_base * x / divisor)` → sine for the first `half` elements, cosine after, rounded to BF16 in the kernel (a timestep embedding). |
 | `kernel::rope_interleaved` | Rotary embedding on interleaved pairs with `precise::cos/sin`, contraction off; trailing values pass through. |
 | `sys` | Re-exports of the objc2 crates, so callers build extra graphs against the same versions. |
 
@@ -105,12 +109,10 @@ re-prove identity when a port changes which one it uses.
 |---|---|---|---|---|
 | ✓ | `hyperion_rng.m` and Wonder's `topaz_wonder_normal_bf16` | topaz-rs | normal BF16, permutation | kit `probes/hyperion25/validate-rust-*.py`, Objective-C parity (done) |
 | ✓ | `crates/seedvr2/src/metal.m`, `vae_metal.m` | topaz-rs | state-fed normal; linear, dense, LoRA, SiLU, staged attention, power, RMS, RoPE; VAE convolution, group norm, linear, attention, SiLU, stddev (done; `src/compat.rs` keeps five C exports for seedvr2-render) | `crates/seedvr2/examples/validate_{rng_seed,block,stack,vae*}.rs`; downstream Wonder and Super Focus validators |
-| 2 | `src/wonder_vae.m` (and what stays in `wonder_metal.m`) | topaz-rs | convolution (cached weights handle), group statistics (graph and manual), numeric, colour pool, `attention_dims` | `topaz-wonder-vae-validate`, `topaz-wonder-frame-validate`, `topaz-wonder-metal-validate`, `topaz-superfocus-validate` |
+| ✓ | `src/wonder_metal.m`, `src/wonder_vae.m` | topaz-rs | convolution (cached weights handle), group statistics (graph and manual), time embedding, colour pool; attention reuses `attention_bf16` (done; no shims needed) | `topaz-wonder-vae-validate`, `topaz-wonder-frame-validate`, `topaz-wonder-metal-validate`, `topaz-superfocus-validate` |
 | 3 | `probes/astra-engine/src/astra_metal.m` | topaz-kit | linear, attention, convolution, norm without the BF16 flag, wavelet blur | `topaz-astra-vae-validate`, `topaz-astra-{unet,trained,symbolic}-validate` |
 | 4 | `probes/seedvr2-render/src/vae_transfer.m`, `render.m` | topaz-kit | temporal VAE feed, cached norm statistics (a fork of seedvr2's former `vae_metal.m`) | seedvr2-render checks |
 
 The seedvr2 step came first because Wonder, Super Focus and seedvr2-render
-call `crates/seedvr2`. seedvr2-render's own `Cargo.lock` predates the
-dependency on this crate, so its `--locked` check needs a lock refresh in
-topaz-kit (additions only). Astra and seedvr2-render live in topaz-kit and switch
+call `crates/seedvr2`. topaz-rs now has no Objective-C sources. Astra and seedvr2-render live in topaz-kit and switch
 there. This crate has no dependency on either repository's model code.
