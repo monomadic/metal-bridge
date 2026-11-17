@@ -300,7 +300,7 @@ impl Convolution<'_> {
             .collect()
     }
 
-    fn shapes(&self) -> Result<[Vec<usize>; 4]> {
+    pub(crate) fn shapes(&self) -> Result<[Vec<usize>; 4]> {
         let out = self.output_extent()?;
         let mut x = vec![self.batch, self.in_channels];
         let mut w = vec![self.out_channels, self.in_channels];

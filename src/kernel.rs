@@ -135,6 +135,43 @@ pub fn exp_half_precise(input: &[f32]) -> Result<Vec<f32>> {
     )
 }
 
+/// One à-trous level of a 3×3 binomial blur on each `[height, width]` plane of
+/// `input` (planes are consecutive), sampling at `radius` pixels and clamping
+/// at the edges: weights `(dy == 0 ? 2 : 1) * (dx == 0 ? 2 : 1) / 16`, summed
+/// in the order dy, dx = -1, 0, 1 (a wavelet colour fix's blur). Threadgroups
+/// of 64 with a bounds check; the constant at index 2 is the `uint4`
+/// `(count, height, width, radius)`.
+pub fn wavelet_blur(input: &[f32], height: usize, width: usize, radius: usize) -> Result<Vec<f32>> {
+    const SOURCE: &str = "kernel void blur(device const float*x [[buffer(0)]],device float*y [[buffer(1)]],constant uint4&d [[buffer(2)]],uint i [[thread_position_in_grid]]){if(i>=d.x)return;uint plane=d.y*d.z;uint base=i/plane*plane;int row=(i%plane)/d.z,col=i%d.z;float sum=0.f;for(int dy=-1;dy<=1;dy++){int yy=clamp(row+dy*int(d.w),0,int(d.y)-1);for(int dx=-1;dx<=1;dx++){int xx=clamp(col+dx*int(d.w),0,int(d.z)-1);float coefficient=float((dy==0?2:1)*(dx==0?2:1))/16.f;sum+=x[base+yy*d.z+xx]*coefficient;}}y[i]=sum;}";
+    check_count(input.len())?;
+    if height
+        .checked_mul(width)
+        .is_none_or(|plane| plane == 0 || !input.len().is_multiple_of(plane))
+    {
+        return Err(Error::InvalidShape(format!(
+            "{} values are not {height}x{width} planes",
+            input.len()
+        )));
+    }
+    let narrow =
+        |v: usize| u32::try_from(v).map_err(|_| Error::InvalidShape(format!("{v} exceeds u32")));
+    let dims = [
+        narrow(input.len())?,
+        narrow(height)?,
+        narrow(width)?,
+        narrow(radius)?,
+    ];
+    let constant: Vec<u8> = dims.iter().flat_map(|d| d.to_ne_bytes()).collect();
+    imp::unary(
+        &format!("{HEADER}{SOURCE}"),
+        "blur",
+        input,
+        Some(&constant),
+        input.len(),
+        64,
+    )
+}
+
 /// Rotary embedding on interleaved pairs in F32, with contraction off.
 ///
 /// `input` is `[rows, heads, head_dim]`; `angles` is `[rows, pairs]` and is

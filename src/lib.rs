@@ -15,7 +15,10 @@
 //! * [`ops`]: graph operations (linear, LoRA merge, SiLU, staged attention,
 //!   convolution, group and RMS normalization).
 //! * [`kernel`]: element-wise Metal kernels where PyTorch's arithmetic has no
-//!   MPSGraph equivalent (BF16 power, precise SiLU and exponential, rotary).
+//!   MPSGraph equivalent (BF16 power, precise SiLU and exponential, rotary,
+//!   wavelet blur).
+//! * [`resident`]: F32 graphs on shared buffers with registered weights kept
+//!   on the device, and sub-graph builders for whole-model graphs.
 //!
 //! Every operation here documents the exact MPSGraph calls it makes. Changing
 //! any of them changes output bits, so consumers re-prove bit-identity before
@@ -28,6 +31,7 @@ pub mod bf16;
 pub mod kernel;
 pub mod ops;
 pub mod random;
+pub mod resident;
 
 #[cfg(target_os = "macos")]
 mod device;
@@ -39,7 +43,7 @@ mod tensor;
 #[cfg(target_os = "macos")]
 pub use device::Context;
 #[cfg(target_os = "macos")]
-pub use graph::{CachedGraph, GraphCache};
+pub use graph::{CachedGraph, GraphCache, GraphIo};
 #[cfg(target_os = "macos")]
 pub use tensor::{
     read_bytes, shape_array, tensor_data_from_buffer, tensor_data_from_bytes,
