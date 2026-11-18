@@ -48,7 +48,9 @@ afterwards.
 | `ops::moments` | Mean and variance over given axes from one cached run targeting both, buffer feed, F32 or BF16. |
 | `resident::{register, unregister}` | Host F32 slices kept on the device: uploaded once with `newBufferWithBytes:`, matched by address and length. |
 | `resident::{linear, attention, convolution, group_norm}` | F32 graphs on shared-buffer feeds, cached per shape (2048), runs serialised under one lock and written through `runWithMTLCommandQueue:feeds:targetOperations:resultsDictionary:`: `x @ wᵀ + b`; fused SDPA (`value_width == width`); convolution with bias; in-graph group norm (mean, variance, `sqrt`, divide), optionally across the batch. |
-| `resident::{run, build}` | Whole-model graphs on the same cache, feed path and lock, assembled from the sub-graph builders the ops above use (Astra's GPU-resident decoder). |
+| `resident::{run, build}` | Whole-model graphs on the same cache, feed path and lock, assembled from the sub-graph builders the ops above use (Astra's GPU-resident encoder). |
+| `resident::{feed, run_targets}` | Device-resident feeds and multi-target runs that return device tensor data, for graphs split into segments whose values cross without a host copy (Astra's segmented UNet). |
+| `resident::{prepare, run_compiled}` | Whole-model graphs compiled once per key to a specialised `MPSGraphExecutable` (waiting for compilation, outside the run lock) and run with inputs in feed order (Astra's decoder). |
 | `ops::avg_pool2d` | Average pool of one plane when the output divides the input exactly (PyTorch's adaptive pool then reduces to this). |
 | `kernel::sinusoidal_bf16` | `scale * exp(log_base * x / divisor)` → sine for the first `half` elements, cosine after, rounded to BF16 in the kernel (a timestep embedding). |
 | `kernel::wavelet_blur` | One à-trous level of a clamped 3×3 binomial blur per plane (a wavelet colour fix). |
@@ -85,7 +87,12 @@ validator is byte-identical to the Objective-C build after it.
 [`doc/metal-bridge-astra-validation.json`](../../doc/metal-bridge-astra-validation.json)
 records topaz-kit's Astra engine: every `astra_metal.m` export, the
 GPU-resident decoder included, matched its replacement bit for bit, and 18
-validator runs (both decoder modes) are byte-identical after the switch. Apple does not promise the MPSGraph random
+validator runs (both decoder modes) are byte-identical after the switch.
+[`doc/metal-bridge-astra-unet-validation.json`](../../doc/metal-bridge-astra-unet-validation.json)
+records the second Astra round, after the Objective-C had grown a segmented
+GPU UNet, a GPU encoder and a compiled float32/float16 decoder: each matched
+its replacement bit for bit, and 47 validator runs are byte-identical after the
+switch. Apple does not promise the MPSGraph random
 stream is stable across OS releases, so record the OS build with every
 checksum.
 
@@ -118,7 +125,7 @@ re-prove identity when a port changes which one it uses.
 | ✓ | `hyperion_rng.m` and Wonder's `topaz_wonder_normal_bf16` | topaz-rs | normal BF16, permutation | kit `probes/hyperion25/validate-rust-*.py`, Objective-C parity (done) |
 | ✓ | `crates/seedvr2/src/metal.m`, `vae_metal.m` | topaz-rs | state-fed normal; linear, dense, LoRA, SiLU, staged attention, power, RMS, RoPE; VAE convolution, group norm, linear, attention, SiLU, stddev (done; `src/compat.rs` keeps five C exports for seedvr2-render) | `crates/seedvr2/examples/validate_{rng_seed,block,stack,vae*}.rs`; downstream Wonder and Super Focus validators |
 | ✓ | `src/wonder_metal.m`, `src/wonder_vae.m` | topaz-rs | convolution (cached weights handle), group statistics (graph and manual), time embedding, colour pool; attention reuses `attention_bf16` (done; no shims needed) | `topaz-wonder-vae-validate`, `topaz-wonder-frame-validate`, `topaz-wonder-metal-validate`, `topaz-superfocus-validate` |
-| ✓ | `probes/astra-engine/src/astra_metal.m` | topaz-kit | `resident`: linear, fused attention, convolution, in-graph group norm, whole-decoder graph; `kernel::wavelet_blur` (done; cached graphs as before) | `topaz-astra-{vae,stage,render,trained,symbolic}-validate`, GPU and `ASTRA_HOST_DECODE=1` decoders |
+| ✓ | `probes/astra-engine/src/astra_metal.m` | topaz-kit | `resident`: linear, fused attention, convolution, in-graph group norm, whole-decoder and whole-encoder graphs, segmented UNet (`feed`, `run_targets`), compiled decoder (`prepare`, `run_compiled`); `kernel::wavelet_blur` (done; cached graphs as before) | `topaz-astra-{vae,stage,render,trained,symbolic}-validate`, GPU, each `ASTRA_HOST_*` stage and `ASTRA_DECODE_F16` |
 | 4 | `probes/seedvr2-render/src/vae_transfer.m`, `render.m` | topaz-kit | temporal VAE feed, cached norm statistics (a fork of seedvr2's former `vae_metal.m`) | seedvr2-render checks |
 
 The seedvr2 step came first because Wonder, Super Focus and seedvr2-render
