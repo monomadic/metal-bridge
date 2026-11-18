@@ -92,7 +92,7 @@ validator runs (both decoder modes) are byte-identical after the switch.
 records the second Astra round, after the Objective-C had grown a segmented
 GPU UNet, a GPU encoder and a compiled float32/float16 decoder: each matched
 its replacement bit for bit, and 47 validator runs are byte-identical after the
-switch. Apple does not promise the MPSGraph random
+switch, again after float16 became the decoder default. Apple does not promise the MPSGraph random
 stream is stable across OS releases, so record the OS build with every
 checksum.
 
@@ -125,7 +125,7 @@ re-prove identity when a port changes which one it uses.
 | ✓ | `hyperion_rng.m` and Wonder's `topaz_wonder_normal_bf16` | topaz-rs | normal BF16, permutation | kit `probes/hyperion25/validate-rust-*.py`, Objective-C parity (done) |
 | ✓ | `crates/seedvr2/src/metal.m`, `vae_metal.m` | topaz-rs | state-fed normal; linear, dense, LoRA, SiLU, staged attention, power, RMS, RoPE; VAE convolution, group norm, linear, attention, SiLU, stddev (done; `src/compat.rs` keeps five C exports for seedvr2-render) | `crates/seedvr2/examples/validate_{rng_seed,block,stack,vae*}.rs`; downstream Wonder and Super Focus validators |
 | ✓ | `src/wonder_metal.m`, `src/wonder_vae.m` | topaz-rs | convolution (cached weights handle), group statistics (graph and manual), time embedding, colour pool; attention reuses `attention_bf16` (done; no shims needed) | `topaz-wonder-vae-validate`, `topaz-wonder-frame-validate`, `topaz-wonder-metal-validate`, `topaz-superfocus-validate` |
-| ✓ | `probes/astra-engine/src/astra_metal.m` | topaz-kit | `resident`: linear, fused attention, convolution, in-graph group norm, whole-decoder and whole-encoder graphs, segmented UNet (`feed`, `run_targets`), compiled decoder (`prepare`, `run_compiled`); `kernel::wavelet_blur` (done; cached graphs as before) | `topaz-astra-{vae,stage,render,trained,symbolic}-validate`, GPU, each `ASTRA_HOST_*` stage and `ASTRA_DECODE_F16` |
+| ✓ | `probes/astra-engine/src/astra_metal.m` | topaz-kit | `resident`: linear, fused attention, convolution, in-graph group norm, whole-decoder and whole-encoder graphs, segmented UNet (`feed`, `run_targets`), compiled decoder (`prepare`, `run_compiled`); `kernel::wavelet_blur` (done; cached graphs as before) | `topaz-astra-{vae,stage,render,trained,symbolic}-validate`, GPU, each `ASTRA_HOST_*` stage, float16 default and `ASTRA_DECODE_F32` |
 | 4 | `probes/seedvr2-render/src/vae_transfer.m`, `render.m` | topaz-kit | temporal VAE feed, cached norm statistics (a fork of seedvr2's former `vae_metal.m`) | seedvr2-render checks |
 
 The seedvr2 step came first because Wonder, Super Focus and seedvr2-render
