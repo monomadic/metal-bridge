@@ -220,6 +220,29 @@ pub fn run<'a>(
     imp::run(key, build, feeds, output)
 }
 
+/// One shared-buffer feed for `values` with `shape`: the resident buffer when
+/// `values` is registered (uploaded on first use), otherwise a fresh copy.
+///
+/// For graphs a port runs itself with [`run_targets`], for example a chain of
+/// segments whose intermediate results stay on the device as tensor data.
+#[cfg(target_os = "macos")]
+pub fn feed(values: &[f32], shape: &[usize]) -> Result<objc2::rc::Retained<crate::TensorData>> {
+    imp::feed(crate::Context::shared()?, values, shape)
+}
+
+/// Run `graph` under the same lock as every other operation here, with
+/// `runWithMTLCommandQueue:feeds:targetTensors:targetOperations:` (see
+/// [`crate::CachedGraph::run_targets`]), and return the targeted results as
+/// device-resident tensor data that can feed a later graph directly.
+#[cfg(target_os = "macos")]
+pub fn run_targets(
+    graph: &crate::CachedGraph,
+    feeds: &[&crate::TensorData],
+    targets: &[usize],
+) -> Result<Vec<objc2::rc::Retained<crate::TensorData>>> {
+    imp::run_targets(graph, feeds, targets)
+}
+
 /// Sub-graph builders shared by the operations above and by ports that build
 /// a whole model graph with [`run`]. Each one makes exactly the MPSGraph
 /// calls listed, in that order.
@@ -542,7 +565,11 @@ mod imp {
 
     /// A shared-buffer feed: the resident buffer for a registered slice
     /// (uploaded on first use), otherwise a fresh copy.
-    fn feed(context: &Context, values: &[f32], shape: &[usize]) -> Result<Retained<TensorData>> {
+    pub(super) fn feed(
+        context: &Context,
+        values: &[f32],
+        shape: &[usize],
+    ) -> Result<Retained<TensorData>> {
         let length = values.len().max(1) * 4;
         let resident = {
             let mut r = registry();
@@ -591,6 +618,16 @@ mod imp {
                 MPSDataType::Float32,
             )
         })
+    }
+
+    pub(super) fn run_targets(
+        graph: &crate::CachedGraph,
+        feeds: &[&TensorData],
+        targets: &[usize],
+    ) -> Result<Vec<Retained<TensorData>>> {
+        let context = Context::shared()?;
+        let _run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
+        graph.run_targets(context, feeds, targets)
     }
 
     pub(super) fn run<'a>(
