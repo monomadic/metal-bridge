@@ -243,6 +243,39 @@ pub fn run_targets(
     imp::run_targets(graph, feeds, targets)
 }
 
+/// Build (or look up) the graph cached under `key` and compile it into an
+/// `MPSGraphExecutable` for its placeholders' F32 shapes, targeting its first
+/// output, without running it.
+///
+/// Compilation uses `compileWithDevice:feeds:targetTensors:targetOperations:
+/// compilationDescriptor:` then `specializeWithDevice:inputTypes:
+/// compilationDescriptor:` (input types in the executable's `feedTensors`
+/// order), both with `waitForCompilationCompletion = YES`, so the work is done
+/// here and not deferred to the first run. It happens outside the run lock, so
+/// several shapes can compile while another graph runs. Executables are kept
+/// by key for the life of the process.
+#[cfg(target_os = "macos")]
+pub fn prepare(
+    key: &str,
+    build: impl FnOnce(&build::Graph) -> Result<crate::GraphIo>,
+) -> Result<()> {
+    imp::compiled(key, build).map(|_| ())
+}
+
+/// Like [`run`], but through the executable [`prepare`] makes (compiling it
+/// first if needed): inputs are passed in its `feedTensors` order with
+/// `runWithMTLCommandQueue:inputsArray:resultsArray:executionDescriptor:`,
+/// into a new shared output buffer, under the run lock.
+#[cfg(target_os = "macos")]
+pub fn run_compiled<'a>(
+    key: &str,
+    build: impl FnOnce(&build::Graph) -> Result<crate::GraphIo>,
+    feeds: impl FnOnce(usize) -> Result<Vec<Feed<'a>>>,
+    output: &mut [f32],
+) -> Result<()> {
+    imp::run_compiled(key, build, feeds, output)
+}
+
 /// Sub-graph builders shared by the operations above and by ports that build
 /// a whole model graph with [`run`]. Each one makes exactly the MPSGraph
 /// calls listed, in that order.
@@ -471,10 +504,14 @@ mod imp {
     use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::ProtocolObject;
     use objc2::AnyThread;
+    use objc2_foundation::NSArray;
     use objc2_foundation::NSDictionary;
     use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
     use objc2_metal_performance_shaders::MPSDataType;
-    use objc2_metal_performance_shaders_graph::MPSGraph;
+    use objc2_metal_performance_shaders_graph::{
+        MPSGraph, MPSGraphCompilationDescriptor, MPSGraphDevice, MPSGraphExecutable,
+        MPSGraphShapedType, MPSGraphTensor, MPSGraphType,
+    };
 
     use super::{build, Feed};
     use crate::graph::{lock, GraphIo};
@@ -617,6 +654,173 @@ mod imp {
                 &shape_array(shape),
                 MPSDataType::Float32,
             )
+        })
+    }
+
+    struct Executables(Mutex<HashMap<String, Retained<MPSGraphExecutable>>>);
+    // SAFETY: an MPSGraphExecutable is immutable once compiled; runs are
+    // serialised by RUN and the map is behind a mutex.
+    unsafe impl Send for Executables {}
+    unsafe impl Sync for Executables {}
+    static EXECUTABLES: LazyLock<Executables> =
+        LazyLock::new(|| Executables(Mutex::new(HashMap::new())));
+
+    fn executables() -> std::sync::MutexGuard<'static, HashMap<String, Retained<MPSGraphExecutable>>>
+    {
+        EXECUTABLES.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    type Entry = std::sync::Arc<Mutex<crate::CachedGraph>>;
+
+    pub(super) fn compiled(
+        key: &str,
+        build: impl FnOnce(&MPSGraph) -> Result<GraphIo>,
+    ) -> Result<(Entry, Retained<MPSGraphExecutable>)> {
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let entry = {
+                let _run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
+                GRAPHS.get_or_build(key, build)?
+            };
+            if let Some(exe) = executables().get(key) {
+                return Ok((entry, exe.clone()));
+            }
+            let exe = {
+                let graph = lock(&entry);
+                let types: Vec<Retained<MPSGraphShapedType>> = graph
+                    .inputs
+                    .iter()
+                    .map(|t| {
+                        // SAFETY: a shaped type for a placeholder's static shape.
+                        unsafe {
+                            MPSGraphShapedType::initWithShape_dataType(
+                                MPSGraphShapedType::alloc(),
+                                t.shape().as_deref(),
+                                MPSDataType::Float32,
+                            )
+                        }
+                    })
+                    .collect();
+                let keys: Vec<&MPSGraphTensor> = graph.inputs.iter().map(|t| &**t).collect();
+                let values: Vec<&MPSGraphShapedType> = types.iter().map(|t| &**t).collect();
+                let feeds = NSDictionary::from_slices(&keys, &values);
+                // SAFETY: a fresh descriptor; plain setter.
+                let descriptor = unsafe {
+                    let d = MPSGraphCompilationDescriptor::new();
+                    d.setWaitForCompilationCompletion(true);
+                    d
+                };
+                // SAFETY: wraps the context's live device.
+                let device = unsafe { MPSGraphDevice::deviceWithMTLDevice(context.device()) };
+                let targets = NSArray::from_retained_slice(&graph.outputs[..1]);
+                // SAFETY: placeholders and target belong to this graph and
+                // every placeholder has a shaped type.
+                unsafe {
+                    let exe = graph
+                        .graph
+                        .compileWithDevice_feeds_targetTensors_targetOperations_compilationDescriptor(
+                            Some(&device),
+                            &feeds,
+                            &targets,
+                            None,
+                            Some(&descriptor),
+                        );
+                    let order = exe
+                        .feedTensors()
+                        .ok_or_else(|| Error::Graph("executable has no feed tensors".into()))?;
+                    let ordered: Vec<Retained<MPSGraphType>> = order
+                        .iter()
+                        .map(|t| {
+                            graph
+                                .inputs
+                                .iter()
+                                .position(|p| std::ptr::eq(&**p, &*t))
+                                .map(|i| Retained::into_super(types[i].clone()))
+                                .ok_or_else(|| Error::Graph("unknown feed tensor".into()))
+                        })
+                        .collect::<Result<_>>()?;
+                    exe.specializeWithDevice_inputTypes_compilationDescriptor(
+                        Some(&device),
+                        &NSArray::from_retained_slice(&ordered),
+                        Some(&descriptor),
+                    );
+                    exe
+                }
+            };
+            let mut map = executables();
+            let exe = map.entry(key.to_owned()).or_insert(exe).clone();
+            Ok((entry, exe))
+        })
+    }
+
+    pub(super) fn run_compiled<'a>(
+        key: &str,
+        build: impl FnOnce(&MPSGraph) -> Result<GraphIo>,
+        feeds: impl FnOnce(usize) -> Result<Vec<Feed<'a>>>,
+        output: &mut [f32],
+    ) -> Result<()> {
+        let context = Context::shared()?;
+        let (entry, exe) = compiled(key, build)?;
+        autoreleasepool(|_| {
+            let (inputs, result_shape) = {
+                let graph = lock(&entry);
+                (graph.inputs.clone(), build::shape(&graph.outputs[0]))
+            };
+            if result_shape.iter().product::<usize>() != output.len() {
+                return Err(Error::InvalidShape(format!(
+                    "graph result {result_shape:?} for {} values",
+                    output.len()
+                )));
+            }
+            let data = feeds(inputs.len())?
+                .iter()
+                .map(|f| feed(context, f.values, f.shape))
+                .collect::<Result<Vec<_>>>()?;
+            if data.len() != inputs.len() {
+                return Err(Error::Graph("feed count".into()));
+            }
+            // SAFETY: a plain getter on a compiled executable.
+            let order = unsafe { exe.feedTensors() }
+                .ok_or_else(|| Error::Graph("executable has no feed tensors".into()))?;
+            let ordered: Vec<Retained<TensorData>> = order
+                .iter()
+                .map(|t| {
+                    inputs
+                        .iter()
+                        .position(|p| std::ptr::eq(&**p, &*t))
+                        .map(|i| data[i].clone())
+                        .ok_or_else(|| Error::Graph("unknown feed tensor".into()))
+                })
+                .collect::<Result<_>>()?;
+            let length = output.len().max(1) * 4;
+            let out = new_buffer(context, length)?;
+            // SAFETY: buffer, shape and data type describe the same tensor.
+            let result = unsafe {
+                TensorData::initWithMTLBuffer_shape_dataType(
+                    TensorData::alloc(),
+                    &out,
+                    &shape_array(&result_shape),
+                    MPSDataType::Float32,
+                )
+            };
+            {
+                let _run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
+                // SAFETY: inputs follow the executable's feed order and match
+                // the shapes it was specialised for.
+                unsafe {
+                    exe.runWithMTLCommandQueue_inputsArray_resultsArray_executionDescriptor(
+                        context.queue(),
+                        &NSArray::from_retained_slice(&ordered),
+                        Some(&NSArray::from_retained_slice(&[result])),
+                        None,
+                    );
+                }
+            }
+            let target = crate::tensor::f32_bytes_mut(output);
+            let n = target.len();
+            // SAFETY: the run has completed and nothing else holds `out`.
+            copy(target, unsafe { &contents(&out, length)[..n] });
+            Ok(())
         })
     }
 
