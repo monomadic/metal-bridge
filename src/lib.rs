@@ -28,6 +28,7 @@
 //! every GPU operation returns [`Error::Unsupported`].
 
 pub mod bf16;
+pub mod f16;
 pub mod kernel;
 pub mod ops;
 pub mod random;

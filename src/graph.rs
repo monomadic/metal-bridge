@@ -56,6 +56,21 @@ impl CachedGraph {
         feeds: &[&MPSGraphTensorData],
         targets: &[usize],
     ) -> Result<Vec<Retained<MPSGraphTensorData>>> {
+        self.run_targets_with(context, feeds, targets, false)
+    }
+
+    /// [`Self::run_targets`]; `core_only` compiles at
+    /// `MPSGraphOptimizationLevel0` (core optimisations, no placement pass),
+    /// so nothing is sent to the Neural Engine. At the default level MPSGraph
+    /// may place float16 work there, and the 1080p Astra UNet with float16
+    /// weights failed to compile for it and returned non-finite values.
+    pub fn run_targets_with(
+        &self,
+        context: &Context,
+        feeds: &[&MPSGraphTensorData],
+        targets: &[usize],
+        core_only: bool,
+    ) -> Result<Vec<Retained<MPSGraphTensorData>>> {
         if targets.is_empty() || targets.iter().any(|&t| t >= self.outputs.len()) {
             return Err(Error::Graph(format!("invalid targets {targets:?}")));
         }
@@ -71,16 +86,40 @@ impl CachedGraph {
         let keys: Vec<&MPSGraphTensor> = self.inputs.iter().map(|t| &**t).collect();
         let feed_dictionary = NSDictionary::from_slices(&keys, feeds);
         let target_array = NSArray::from_retained_slice(&selected);
-        // SAFETY: placeholders and targets belong to this graph and every feed
-        // was created for the placeholder it is paired with.
-        let results = unsafe {
-            self.graph
-                .runWithMTLCommandQueue_feeds_targetTensors_targetOperations(
+        let results = if core_only {
+            use objc2_metal_performance_shaders_graph::{
+                MPSGraphCompilationDescriptor, MPSGraphExecutionDescriptor, MPSGraphOptimization,
+            };
+            // SAFETY: placeholders and targets belong to this graph and every
+            // feed was created for the placeholder it is paired with; the
+            // descriptors are fresh objects, and the run waits for completion
+            // like the synchronous call.
+            unsafe {
+                let compile = MPSGraphCompilationDescriptor::new();
+                compile.setOptimizationLevel(MPSGraphOptimization::Level0);
+                let exec = MPSGraphExecutionDescriptor::new();
+                exec.setWaitUntilCompleted(true);
+                exec.setCompilationDescriptor(Some(&compile));
+                self.graph
+                    .runAsyncWithMTLCommandQueue_feeds_targetTensors_targetOperations_executionDescriptor(
+                        context.queue(),
+                        &feed_dictionary,
+                        &target_array,
+                        None,
+                        Some(&exec),
+                    )
+            }
+        } else {
+            // SAFETY: placeholders and targets belong to this graph and every
+            // feed was created for the placeholder it is paired with.
+            unsafe {
+                self.graph.runWithMTLCommandQueue_feeds_targetTensors_targetOperations(
                     context.queue(),
                     &feed_dictionary,
                     &target_array,
                     None,
                 )
+            }
         };
         selected
             .iter()

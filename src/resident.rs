@@ -230,6 +230,16 @@ pub fn feed(values: &[f32], shape: &[usize]) -> Result<objc2::rc::Retained<crate
     imp::feed(crate::Context::shared()?, values, shape)
 }
 
+/// [`feed`] in float16: `values` narrowed with [`crate::f16::from_f32`] into
+/// a `Float16` tensor of `shape`, for a placeholder made by
+/// [`build::placeholder_half`]. A registered slice is narrowed and uploaded
+/// once and stays resident (apart from its float32 copy, which is uploaded
+/// only if [`feed`] asks for it); an unregistered one is narrowed per call.
+#[cfg(target_os = "macos")]
+pub fn feed_half(values: &[f32], shape: &[usize]) -> Result<objc2::rc::Retained<crate::TensorData>> {
+    imp::feed_half(crate::Context::shared()?, values, shape)
+}
+
 /// Run `graph` under the same lock as every other operation here, with
 /// `runWithMTLCommandQueue:feeds:targetTensors:targetOperations:` (see
 /// [`crate::CachedGraph::run_targets`]), and return the targeted results as
@@ -241,6 +251,18 @@ pub fn run_targets(
     targets: &[usize],
 ) -> Result<Vec<objc2::rc::Retained<crate::TensorData>>> {
     imp::run_targets(graph, feeds, targets)
+}
+
+/// [`run_targets`] compiled with core optimisations only
+/// ([`crate::CachedGraph::run_targets_with`]): no Neural Engine placement.
+/// For graphs fed float16 data, which MPSGraph would otherwise place there.
+#[cfg(target_os = "macos")]
+pub fn run_targets_core(
+    graph: &crate::CachedGraph,
+    feeds: &[&crate::TensorData],
+    targets: &[usize],
+) -> Result<Vec<objc2::rc::Retained<crate::TensorData>>> {
+    imp::run_targets_core(graph, feeds, targets)
 }
 
 /// Build (or look up) the graph cached under `key` and compile it into an
@@ -299,6 +321,18 @@ pub mod build {
             graph.placeholderWithShape_dataType_name(
                 Some(&shape_array(shape)),
                 MPSDataType::Float32,
+                None,
+            )
+        }
+    }
+
+    /// A `Float16` placeholder, fed by [`super::feed_half`].
+    pub fn placeholder_half(graph: &Graph, shape: &[usize]) -> Retained<Tensor> {
+        // SAFETY: a static placeholder on a live graph.
+        unsafe {
+            graph.placeholderWithShape_dataType_name(
+                Some(&shape_array(shape)),
+                MPSDataType::Float16,
                 None,
             )
         }
@@ -523,6 +557,8 @@ mod imp {
     struct Registry {
         registered: HashSet<(usize, usize)>,
         resident: HashMap<(usize, usize), Buffer>,
+        /// Float16 copies of registered slices, made by `feed_half`.
+        half: HashMap<(usize, usize), Buffer>,
     }
     struct Shared(Mutex<Registry>);
     // SAFETY: Metal buffers may be used from any thread; the map is behind a
@@ -534,6 +570,7 @@ mod imp {
         Shared(Mutex::new(Registry {
             registered: HashSet::new(),
             resident: HashMap::new(),
+            half: HashMap::new(),
         }))
     });
     static GRAPHS: LazyLock<GraphCache> = LazyLock::new(|| GraphCache::new(2048));
@@ -559,6 +596,7 @@ mod imp {
             let mut r = registry();
             r.registered.remove(&key(values));
             r.resident.remove(&key(values));
+            r.half.remove(&key(values));
         }
     }
 
@@ -653,6 +691,50 @@ mod imp {
                 &buffer,
                 &shape_array(shape),
                 MPSDataType::Float32,
+            )
+        })
+    }
+
+    fn narrowed(context: &Context, values: &[f32]) -> Result<Buffer> {
+        let length = values.len().max(1) * 2;
+        let buffer = new_buffer(context, length)?;
+        // SAFETY: the new buffer is not shared yet; any u16 slot is valid.
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(buffer.contents().as_ptr().cast::<u16>(), values.len())
+        };
+        let step = values.len().div_ceil(8).max(1 << 20);
+        std::thread::scope(|s| {
+            for (o, v) in out.chunks_mut(step).zip(values.chunks(step)) {
+                s.spawn(move || crate::f16::narrow_into(v, o));
+            }
+        });
+        Ok(buffer)
+    }
+
+    pub(super) fn feed_half(
+        context: &Context,
+        values: &[f32],
+        shape: &[usize],
+    ) -> Result<Retained<TensorData>> {
+        let registered = registry().registered.contains(&key(values));
+        let cached = registered.then(|| registry().half.get(&key(values)).cloned()).flatten();
+        let buffer = match cached {
+            Some(buffer) => buffer,
+            None => {
+                let buffer = narrowed(context, values)?;
+                if registered {
+                    registry().half.insert(key(values), buffer.clone());
+                }
+                buffer
+            }
+        };
+        // SAFETY: buffer, shape and data type describe the same tensor.
+        Ok(unsafe {
+            TensorData::initWithMTLBuffer_shape_dataType(
+                TensorData::alloc(),
+                &buffer,
+                &shape_array(shape),
+                MPSDataType::Float16,
             )
         })
     }
@@ -832,6 +914,16 @@ mod imp {
         let context = Context::shared()?;
         let _run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
         graph.run_targets(context, feeds, targets)
+    }
+
+    pub(super) fn run_targets_core(
+        graph: &crate::CachedGraph,
+        feeds: &[&TensorData],
+        targets: &[usize],
+    ) -> Result<Vec<Retained<TensorData>>> {
+        let context = Context::shared()?;
+        let _run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
+        graph.run_targets_with(context, feeds, targets, true)
     }
 
     pub(super) fn run<'a>(
