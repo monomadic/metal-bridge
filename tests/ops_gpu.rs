@@ -157,3 +157,24 @@ fn bf16_mean_order_follows_the_reduced_shape() {
     let three = ops::mean_bf16(&row.repeat(58 * 20), &[58, 20, 128]).unwrap();
     assert!(three.iter().all(|&m| m == 0.98046875));
 }
+
+#[test]
+fn text_window_mean_matches_native_bf16_tie() {
+    // Super Focus v3, shifted block 17, text token 3, head 16, channel 47.
+    let windows: [u16; 49] = [
+        0x3f34, 0xbe08, 0xbf23, 0xbf2f, 0xbf1a, 0xbf34, 0xbf5a, 0x3e91, 0x3dfc, 0xbe6e, 0xbe95,
+        0xbea7, 0xbea2, 0xbe2f, 0x3e68, 0x3ed8, 0x3ebe, 0x3e89, 0x3e41, 0x3d13, 0x3e6c, 0x3518,
+        0xbd32, 0x3d1a, 0xbcbe, 0xbd9b, 0xbe81, 0xbeba, 0xbf2b, 0xbef6, 0xbf02, 0xbf1c, 0xbe1a,
+        0xbf28, 0xbf21, 0xbf46, 0xbf46, 0xbf1b, 0xbf25, 0xbe9d, 0xbf50, 0xbf34, 0xbd6e, 0xbe9d,
+        0xbdf4, 0xbed4, 0xbe63, 0xbedf, 0xbdb0,
+    ];
+    let shape = [58, 49, 20, 128];
+    let mut values = vec![0.; shape.iter().product()];
+    for (window, bits) in windows.iter().enumerate() {
+        let offset = ((3 * 49 + window) * 20 + 16) * 128 + 47;
+        values[offset] = f32::from_bits(u32::from(*bits) << 16);
+    }
+    let means = ops::mean_bf16_axis(&values, &shape, 1).unwrap();
+    assert_eq!(means.len(), 58 * 20 * 128);
+    assert_eq!(means[(3 * 20 + 16) * 128 + 47], -0.26171875);
+}

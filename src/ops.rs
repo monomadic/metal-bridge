@@ -416,13 +416,20 @@ pub fn group_norm_f32(
 /// shape the reference reduces, not a slice of it: the order decides BF16 ties
 /// that an exact host mean rounds the other way.
 pub fn mean_bf16(values: &[f32], shape: &[usize]) -> Result<Vec<f32>> {
+    mean_bf16_axis(values, shape, shape.len().saturating_sub(1))
+}
+
+/// Reduce BF16 values along a single axis in their native tensor layout.
+pub fn mean_bf16_axis(values: &[f32], shape: &[usize], axis: usize) -> Result<Vec<f32>> {
     check_len("mean input", values, shape)?;
-    if shape.is_empty() {
-        return Err(Error::InvalidShape("mean needs at least one axis".into()));
+    if axis >= shape.len() {
+        return Err(Error::InvalidShape(format!(
+            "mean axis {axis} of {shape:?}"
+        )));
     }
     #[cfg(target_os = "macos")]
     {
-        imp::mean_bf16(values, shape)
+        imp::mean_bf16_axis(values, shape, axis)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1241,21 +1248,20 @@ mod imp {
         })
     }
 
-    pub(super) fn mean_bf16(values: &[f32], shape: &[usize]) -> Result<Vec<f32>> {
+    pub(super) fn mean_bf16_axis(values: &[f32], shape: &[usize], axis: usize) -> Result<Vec<f32>> {
         let context = Context::shared()?;
-        let last = shape.len() - 1;
         autoreleasepool(|_| {
             let x = bf16_buffer(context, values, shape)?;
             run_cached(
-                &format!("mean.bf16:{shape:?}"),
+                &format!("mean.bf16:{shape:?}:{axis}"),
                 &[&x],
                 |g| {
                     let xt = placeholder(g, shape, DataType::BF16);
-                    // SAFETY: the last axis is in range for this placeholder.
-                    let mean = unsafe { g.meanOfTensor_axes_name(&xt, &axes(&[last]), None) };
+                    // SAFETY: the axis is in range for this placeholder.
+                    let mean = unsafe { g.meanOfTensor_axes_name(&xt, &axes(&[axis]), None) };
                     Ok((vec![xt], vec![mean]))
                 },
-                shape[..last].iter().product(),
+                values.len() / shape[axis],
                 Precision::Bf16,
             )
         })
