@@ -104,3 +104,105 @@ fn wavelet_blur_keeps_constants_and_checks_planes() {
     assert!(kernel::wavelet_blur(&x, 4, 7, 1).is_err());
     assert!(kernel::wavelet_blur(&x, 0, 7, 1).is_err());
 }
+
+/// Run a graph of one input (plus optional extra feeds) built by `body`.
+fn graph(
+    key: &str,
+    feeds: &[(&[f32], &[usize])],
+    count: usize,
+    body: impl Fn(&resident::build::Graph, &[&resident::build::Tensor]) -> metal_bridge::Result<metal_bridge::sys::objc2::rc::Retained<resident::build::Tensor>>,
+) -> Vec<f32> {
+    let mut output = vec![0.; count];
+    resident::run(
+        key,
+        |g| {
+            let inputs: Vec<_> = feeds
+                .iter()
+                .map(|(_, shape)| resident::build::placeholder(g, shape))
+                .collect();
+            let refs: Vec<&resident::build::Tensor> = inputs.iter().map(|t| &**t).collect();
+            let result = body(g, &refs)?;
+            Ok((inputs, vec![result]))
+        },
+        |_| {
+            Ok(feeds
+                .iter()
+                .map(|&(values, shape)| resident::Feed { values, shape })
+                .collect())
+        },
+        &mut output,
+    )
+    .unwrap();
+    output
+}
+
+#[test]
+fn shape_activation_and_transposed_convolution_builders() {
+    use resident::build::*;
+    let x: Vec<f32> = (1..=6).map(|v| v as f32).collect();
+    let shape = [1usize, 1, 2, 3];
+    // Reflection repeats neither edge: [3 2 | 1 2 3 | 2 1] per row.
+    let padded = graph("test/pad", &[(&x, &shape)], 14, |g, t| {
+        Ok(pad_reflect(g, t[0], &[0, 0, 0, 2]))
+    });
+    assert_eq!(padded, [3., 2., 1., 2., 3., 2., 1., 6., 5., 4., 5., 6., 5., 4.]);
+
+    let signed = [-2., 0., 3., -0.5, 1., -7.];
+    let rectified = graph("test/relu", &[(&signed, &shape)], 6, |g, t| Ok(relu(g, t[0])));
+    assert_eq!(rectified, [0., 0., 3., 0., 1., 0.]);
+    let squashed = graph("test/sigmoid", &[(&[0.; 6], &shape)], 6, |g, t| Ok(sigmoid(g, t[0])));
+    assert_eq!(squashed, [0.5; 6]);
+
+    // Stack on a new axis, then take the second entry back out; and join the
+    // last column to the first along the width.
+    let second = graph("test/stack", &[(&x, &shape), (&signed, &shape)], 6, |g, t| {
+        let both = stack(g, &[t[0], t[1]], 2);
+        Ok(reshape(g, &slice(g, &both, 2, 1, 1), &[1, 1, 2, 3]))
+    });
+    assert_eq!(second, signed);
+    let joined = graph("test/concat", &[(&x, &shape)], 4, |g, t| {
+        Ok(concat(g, &[&slice(g, t[0], 3, 2, 1), &slice(g, t[0], 3, 0, 1)], 3))
+    });
+    assert_eq!(joined, [3., 1., 6., 4.]);
+
+    // PyTorch's ConvTranspose2d(kernel 3, stride 2, padding 1, output
+    // padding 1) with a kernel of ones.
+    let doubled = graph(
+        "test/transpose",
+        &[(&[1., 2., 3., 4.], &[1, 1, 2, 2]), (&[1.; 9], &[1, 1, 3, 3])],
+        16,
+        |g, t| convolution_transpose(g, t[0], t[1], [2, 2], [1, 1], &[1, 1, 4, 4]),
+    );
+    assert_eq!(
+        doubled,
+        [1., 3., 2., 2., 4., 10., 6., 6., 3., 7., 4., 4., 3., 7., 4., 4.]
+    );
+}
+
+#[test]
+fn real_fourier_transform_is_unitary_and_inverts() {
+    use resident::build::*;
+    let x: Vec<f32> = (0..24).map(|v| ((v * 7 % 11) as f32) - 3.0).collect();
+    let shape = [1usize, 1, 4, 6];
+    // The zero-frequency term is the sum over the unitary scale √24; the last
+    // axis keeps 6 / 2 + 1 bins.
+    let real = graph("test/fft", &[(&x, &shape)], 16, |g, t| Ok(real_fft(g, t[0], &[2, 3])?.0));
+    let sum: f32 = x.iter().sum();
+    assert!((real[0] - sum / 24f32.sqrt()).abs() < 1e-5, "{} vs {}", real[0], sum);
+    let back = graph("test/ifft", &[(&x, &shape)], 24, |g, t| {
+        let (real, imaginary) = real_fft(g, t[0], &[2, 3])?;
+        inverse_real_fft(g, &real, &imaginary, &[2, 3], false)
+    });
+    for (restored, original) in back.iter().zip(&x) {
+        assert!((restored - original).abs() < 1e-5, "{restored} vs {original}");
+    }
+    // An odd last axis needs the odd flag to come back at its own length.
+    let odd: Vec<f32> = x[..20].to_vec();
+    let back = graph("test/ifft-odd", &[(&odd, &[1, 1, 4, 5])], 20, |g, t| {
+        let (real, imaginary) = real_fft(g, t[0], &[2, 3])?;
+        inverse_real_fft(g, &real, &imaginary, &[2, 3], true)
+    });
+    for (restored, original) in back.iter().zip(&odd) {
+        assert!((restored - original).abs() < 1e-5, "{restored} vs {original}");
+    }
+}

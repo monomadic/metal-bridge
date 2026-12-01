@@ -307,8 +307,10 @@ pub mod build {
     use objc2::Message;
     use objc2_metal_performance_shaders::MPSDataType;
     pub use objc2_metal_performance_shaders_graph::{MPSGraph as Graph, MPSGraphTensor as Tensor};
+    use objc2_foundation::NSArray;
     use objc2_metal_performance_shaders_graph::{
-        MPSGraphConvolution2DOpDescriptor, MPSGraphConvolution3DOpDescriptor, MPSGraphPaddingStyle,
+        MPSGraphConvolution2DOpDescriptor, MPSGraphConvolution3DOpDescriptor,
+        MPSGraphFFTDescriptor, MPSGraphFFTScalingMode, MPSGraphPaddingMode, MPSGraphPaddingStyle,
         MPSGraphTensorNamedDataLayout,
     };
 
@@ -526,6 +528,171 @@ pub mod build {
     pub fn broadcast(graph: &Graph, tensor: &Tensor, shape: &[usize]) -> Retained<Tensor> {
         // SAFETY: the target shape is broadcast-compatible.
         unsafe { graph.broadcastTensor_toShape_name(tensor, &shape_array(shape), None) }
+    }
+
+    /// `reLUWithTensor:`.
+    pub fn relu(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.reLUWithTensor_name(x, None) }
+    }
+
+    /// `sigmoidWithTensor:`.
+    pub fn sigmoid(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.sigmoidWithTensor_name(x, None) }
+    }
+
+    /// `padTensor:withPaddingMode:Reflect` with the same amount before and
+    /// after each axis; `pad` has one entry per axis of `x`. Each entry must
+    /// be smaller than its axis, as reflection needs.
+    pub fn pad_reflect(graph: &Graph, x: &Tensor, pad: &[usize]) -> Retained<Tensor> {
+        let amounts = shape_array(pad);
+        // SAFETY: one padding per axis of a tensor of this graph.
+        unsafe {
+            graph.padTensor_withPaddingMode_leftPadding_rightPadding_constantValue_name(
+                x,
+                MPSGraphPaddingMode::Reflect,
+                &amounts,
+                &amounts,
+                0.0,
+                None,
+            )
+        }
+    }
+
+    /// `concatTensors:dimension:`.
+    pub fn concat(graph: &Graph, tensors: &[&Tensor], axis: usize) -> Retained<Tensor> {
+        let array = NSArray::from_slice(tensors);
+        // SAFETY: tensors of this graph that agree on every other axis.
+        unsafe { graph.concatTensors_dimension_name(&array, axis as isize, None) }
+    }
+
+    /// `stackTensors:axis:`: a new axis of length `tensors.len()` at `axis`.
+    pub fn stack(graph: &Graph, tensors: &[&Tensor], axis: usize) -> Retained<Tensor> {
+        let array = NSArray::from_slice(tensors);
+        // SAFETY: tensors of this graph with one shape.
+        unsafe { graph.stackTensors_axis_name(&array, axis as isize, None) }
+    }
+
+    /// `sliceTensor:dimension:start:length:`.
+    pub fn slice(
+        graph: &Graph,
+        x: &Tensor,
+        axis: usize,
+        start: usize,
+        length: usize,
+    ) -> Retained<Tensor> {
+        // SAFETY: the caller keeps the range inside the axis.
+        unsafe {
+            graph.sliceTensor_dimension_start_length_name(
+                x,
+                axis,
+                start as isize,
+                length as isize,
+                None,
+            )
+        }
+    }
+
+    /// Transposed 2-D convolution without bias, groups 1, dilation 1, as
+    /// PyTorch's `ConvTranspose2d`: `x [n, in, h, w]`, `w [in, out, kh, kw]`
+    /// (PyTorch's own layout, which is OIHW of the forward convolution this
+    /// is the transpose of), explicit symmetric `pad`, and the result shape
+    /// `output [n, out, h', w']`, which carries any output padding.
+    ///
+    /// `convolutionTranspose2DWithSourceTensor:weightsTensor:outputShape:
+    /// descriptor:` with an NCHW/OIHW descriptor.
+    pub fn convolution_transpose(
+        graph: &Graph,
+        x: &Tensor,
+        w: &Tensor,
+        stride: [usize; 2],
+        pad: [usize; 2],
+        output: &[usize],
+    ) -> Result<Retained<Tensor>> {
+        // SAFETY: descriptors take plain integers; the tensors belong to this
+        // graph and match the named layouts.
+        unsafe {
+            let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
+                stride[1], stride[0], 1, 1, 1, pad[1], pad[1], pad[0], pad[0],
+                MPSGraphPaddingStyle::Explicit,
+                MPSGraphTensorNamedDataLayout::NCHW,
+                MPSGraphTensorNamedDataLayout::OIHW,
+            )
+            .ok_or_else(|| Error::Graph("transposed convolution descriptor".into()))?;
+            Ok(graph.convolutionTranspose2DWithSourceTensor_weightsTensor_outputShape_descriptor_name(
+                x,
+                w,
+                &shape_array(output),
+                &d,
+                None,
+            ))
+        }
+    }
+
+    fn fft_descriptor(inverse: bool, odd: bool) -> Result<Retained<MPSGraphFFTDescriptor>> {
+        if !objc2::available!(macos = 14.0) {
+            return Err(Error::OsTooOld("Fourier transforms require macOS 14"));
+        }
+        // SAFETY: a fresh descriptor and plain setters.
+        unsafe {
+            let d = MPSGraphFFTDescriptor::descriptor()
+                .ok_or_else(|| Error::Graph("Fourier transform descriptor".into()))?;
+            d.setInverse(inverse);
+            d.setScalingMode(MPSGraphFFTScalingMode::Unitary);
+            d.setRoundToOddHermitean(odd);
+            Ok(d)
+        }
+    }
+
+    /// Real-input Fourier transform over `axes` with unitary scaling
+    /// (`torch.fft.rfftn(norm="ortho")`), as its real and imaginary parts.
+    /// The last axis in `axes` keeps `n / 2 + 1` entries. Needs macOS 14.
+    ///
+    /// `realToHermiteanFFTWithTensor:axes:descriptor:`, then
+    /// `realPartOfTensor` and `imaginaryPartOfTensor`.
+    pub fn real_fft(
+        graph: &Graph,
+        x: &Tensor,
+        axes: &[usize],
+    ) -> Result<(Retained<Tensor>, Retained<Tensor>)> {
+        let d = fft_descriptor(false, false)?;
+        // SAFETY: axes are within the tensor's last four dimensions.
+        unsafe {
+            let spectrum =
+                graph.realToHermiteanFFTWithTensor_axes_descriptor_name(x, &shape_array(axes), &d, None);
+            Ok((
+                graph.realPartOfTensor_name(&spectrum, None),
+                graph.imaginaryPartOfTensor_name(&spectrum, None),
+            ))
+        }
+    }
+
+    /// The inverse of [`real_fft`] (`torch.fft.irfftn(norm="ortho")`): a real
+    /// tensor from the half spectrum `real + i·imaginary`. `odd` says the
+    /// restored last axis has odd length. Needs macOS 14.
+    ///
+    /// `complexTensorWithRealTensor:imaginaryTensor:`, then
+    /// `HermiteanToRealFFTWithTensor:axes:descriptor:` (inverse, unitary).
+    pub fn inverse_real_fft(
+        graph: &Graph,
+        real: &Tensor,
+        imaginary: &Tensor,
+        axes: &[usize],
+        odd: bool,
+    ) -> Result<Retained<Tensor>> {
+        let d = fft_descriptor(true, odd)?;
+        // SAFETY: two real tensors of one shape on this graph.
+        unsafe {
+            let spectrum =
+                graph.complexTensorWithRealTensor_imaginaryTensor_name(real, imaginary, None);
+            Ok(graph.HermiteanToRealFFTWithTensor_axes_descriptor_name(
+                &spectrum,
+                &shape_array(axes),
+                &d,
+                None,
+            ))
+        }
     }
 }
 
