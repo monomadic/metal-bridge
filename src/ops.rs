@@ -604,6 +604,35 @@ pub fn moments(
     }
 }
 
+/// F32 mean and BF16 population variance of `input` over `axes` from one BF16
+/// buffer feed and one cached graph run: placeholder of `shape` in BF16,
+/// `varianceOfTensor` on it, and `meanOfTensor` on its `castTensor` to
+/// Float32. Returns `(mean, variance)` in row-major order of the kept axes.
+///
+/// For BF16-representable input this equals the variance of
+/// [`moments`] in BF16 and the mean of [`moments`] in F32 (the pair
+/// PyTorch's MPS `var_mean` produces), with one upload instead of two. The
+/// feed narrows to BF16, so other input changes the mean.
+pub fn mean_f32_variance_bf16(
+    input: &[f32],
+    shape: &[usize],
+    axes: &[usize],
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    check_len("moments input", input, shape)?;
+    if axes.is_empty() || axes.iter().any(|&a| a >= shape.len()) || !axes.is_sorted_by(|a, b| a < b)
+    {
+        return Err(Error::InvalidShape(format!("axes {axes:?} of {shape:?}")));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        imp::mean_f32_variance_bf16(input, shape, axes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
 /// Average pooling of one `[height, width]` plane to `[out_height,
 /// out_width]` when both extents divide exactly (PyTorch's adaptive average
 /// pool reduces to this). Uncached graph: `[1, 1, h, w]` placeholder,
@@ -1187,6 +1216,41 @@ mod imp {
             Ok((
                 read(&results[0], kept, precision)?,
                 read(&results[1], kept, precision)?,
+            ))
+        })
+    }
+
+    pub(super) fn mean_f32_variance_bf16(
+        input: &[f32],
+        shape: &[usize],
+        axes: &[usize],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let kept: usize = (0..shape.len())
+            .filter(|i| !axes.contains(i))
+            .map(|i| shape[i])
+            .product();
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let x = bf16_buffer(context, input, shape)?;
+            let key = format!("moments.mixed:{shape:?}:{axes:?}");
+            let entry = GRAPHS.get_or_build(&key, |g| {
+                let xt = placeholder(g, shape, DataType::BF16);
+                let reduce = shape_array(axes);
+                // SAFETY: tensors belong to this graph; axes are in range.
+                let (mean, variance) = unsafe {
+                    let wide = g.castTensor_toType_name(&xt, DataType::F32.mps(), None);
+                    (
+                        g.meanOfTensor_axes_name(&wide, &reduce, None),
+                        g.varianceOfTensor_axes_name(&xt, &reduce, None),
+                    )
+                };
+                Ok((vec![xt], vec![mean, variance]))
+            })?;
+            let graph = lock(&entry);
+            let results = graph.run(context, &[&x])?;
+            Ok((
+                read(&results[0], kept, Precision::F32)?,
+                read(&results[1], kept, Precision::Bf16)?,
             ))
         })
     }
