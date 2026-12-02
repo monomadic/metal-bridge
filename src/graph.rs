@@ -83,6 +83,7 @@ impl CachedGraph {
                 self.inputs.len()
             )));
         }
+        let _span = crate::profile::span("bridge.run");
         let keys: Vec<&MPSGraphTensor> = self.inputs.iter().map(|t| &**t).collect();
         let feed_dictionary = NSDictionary::from_slices(&keys, feeds);
         let target_array = NSArray::from_retained_slice(&selected);

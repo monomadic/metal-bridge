@@ -17,6 +17,7 @@
 //! * [`kernel`]: element-wise Metal kernels where PyTorch's arithmetic has no
 //!   MPSGraph equivalent (BF16 power, precise SiLU and exponential, rotary,
 //!   wavelet blur).
+//! * [`profile`]: opt-in wall-time accounting for the feed, run and read steps.
 //! * [`resident`]: F32 graphs on shared buffers with registered weights kept
 //!   on the device, and sub-graph builders for whole-model graphs.
 //!
@@ -31,6 +32,7 @@ pub mod bf16;
 pub mod f16;
 pub mod kernel;
 pub mod ops;
+pub mod profile;
 pub mod random;
 pub mod resident;
 

@@ -703,6 +703,7 @@ mod imp {
         values: &[f32],
         shape: &[usize],
     ) -> Result<Retained<TensorData>> {
+        let _span = crate::profile::span("bridge.feed");
         tensor_data_from_buffer(context, DataType::BF16, shape, |bytes| {
             for (chunk, &v) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(values) {
                 *chunk = bf16::from_f32(v).to_ne_bytes();
@@ -730,6 +731,7 @@ mod imp {
     }
 
     fn read(data: &TensorData, count: usize, precision: Precision) -> Result<Vec<f32>> {
+        let _span = crate::profile::span("bridge.read");
         let mut values = try_zeroed::<f32>(count)?;
         match precision {
             Precision::F32 => read_bytes(data, DataType::F32, f32_bytes_mut(&mut values))?,
@@ -1096,9 +1098,12 @@ mod imp {
     ) -> Result<Retained<TensorData>> {
         match precision {
             Precision::Bf16 => bf16_buffer(context, values, shape),
-            Precision::F32 => tensor_data_from_buffer(context, DataType::F32, shape, |bytes| {
-                bytes.copy_from_slice(f32_bytes(values))
-            }),
+            Precision::F32 => {
+                let _span = crate::profile::span("bridge.feed");
+                tensor_data_from_buffer(context, DataType::F32, shape, |bytes| {
+                    bytes.copy_from_slice(f32_bytes(values))
+                })
+            }
         }
     }
 
