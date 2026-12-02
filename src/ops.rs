@@ -576,6 +576,44 @@ impl Conv2d {
             Err(Error::Unsupported)
         }
     }
+
+    /// [`Conv2d::apply`] for one BF16 image, also returning the statistics a
+    /// following group normalization needs, from the same graph run: the
+    /// convolution output is `reshapeTensor` to `[1, groups, rest]`, then
+    /// `varianceOfTensor` on it and `meanOfTensor` on its `castTensor` to
+    /// Float32, both over axis 2. Returns `(output, mean, variance)`.
+    ///
+    /// The statistics equal [`mean_f32_variance_bf16`] on the output, without
+    /// feeding the output back to the device.
+    pub fn apply_with_group_statistics(
+        &self,
+        input: &[f32],
+        geometry: &Conv2dInput,
+        groups: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let [co, ci, _, _] = self.shape;
+        let x = [geometry.batch, ci, geometry.height, geometry.width];
+        check_len("convolution input", input, &x)?;
+        let [oh, ow] = self.output_extent(geometry)?;
+        count(&[geometry.batch, co, oh, ow])?;
+        if geometry.batch != 1
+            || groups == 0
+            || !co.is_multiple_of(groups)
+            || self.precision != Precision::Bf16
+        {
+            return Err(Error::InvalidShape(format!(
+                "{groups} statistics groups of {co} channels"
+            )));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            imp::conv2d_statistics(self, input, geometry, [oh, ow], groups)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(Error::Unsupported)
+        }
+    }
 }
 
 /// Mean and variance (population) of `input` over `axes`, from one cached
@@ -1216,6 +1254,64 @@ mod imp {
             Ok((
                 read(&results[0], kept, precision)?,
                 read(&results[1], kept, precision)?,
+            ))
+        })
+    }
+
+    pub(super) fn conv2d_statistics(
+        layer: &Conv2d,
+        input: &[f32],
+        geometry: &Conv2dInput,
+        [oh, ow]: [usize; 2],
+        groups: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let [co, ci, kh, kw] = layer.shape;
+        let xs = [1, ci, geometry.height, geometry.width];
+        let ([sy, sx], [py, px]) = (geometry.stride, geometry.padding);
+        let grouped = [1, groups, co / groups * oh * ow];
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let x = bf16_buffer(context, input, &xs)?;
+            let key = format!(
+                "conv2d.statistics:{xs:?}:{:?}:{sy}:{sx}:{py}:{px}:{groups}",
+                layer.shape
+            );
+            let entry = GRAPHS.get_or_build(&key, |g| {
+                let xt = placeholder(g, &xs, DataType::BF16);
+                let wt = placeholder(g, &[co, ci, kh, kw], DataType::BF16);
+                let bt = placeholder(g, &[1, co, 1, 1], DataType::BF16);
+                let reduce = shape_array(&[2]);
+                // SAFETY: the descriptor takes plain integers; tensors belong
+                // to this graph, match the NCHW/OIHW layouts, and the reshape
+                // keeps the element count.
+                let (y, mean, variance) = unsafe {
+                    let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
+                        sx, sy, 1, 1, 1, px, px, py, py,
+                        MPSGraphPaddingStyle::Explicit,
+                        MPSGraphTensorNamedDataLayout::NCHW,
+                        MPSGraphTensorNamedDataLayout::OIHW,
+                    )
+                    .ok_or_else(|| Error::Graph("convolution 2D descriptor".into()))?;
+                    let conv = g.convolution2DWithSourceTensor_weightsTensor_descriptor_name(
+                        &xt, &wt, &d, None,
+                    );
+                    let y = g.additionWithPrimaryTensor_secondaryTensor_name(&conv, &bt, None);
+                    let flat = g.reshapeTensor_withShape_name(&y, &shape_array(&grouped), None);
+                    let wide = g.castTensor_toType_name(&flat, DataType::F32.mps(), None);
+                    (
+                        y,
+                        g.meanOfTensor_axes_name(&wide, &reduce, None),
+                        g.varianceOfTensor_axes_name(&flat, &reduce, None),
+                    )
+                };
+                Ok((vec![xt, wt, bt], vec![y, mean, variance]))
+            })?;
+            let graph = lock(&entry);
+            let results = graph.run(context, &[&x, &layer.weight, &layer.bias])?;
+            Ok((
+                read(&results[0], co * oh * ow, Precision::Bf16)?,
+                read(&results[1], groups, Precision::F32)?,
+                read(&results[2], groups, Precision::Bf16)?,
             ))
         })
     }
