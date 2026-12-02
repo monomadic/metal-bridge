@@ -614,6 +614,62 @@ impl Conv2d {
             Err(Error::Unsupported)
         }
     }
+
+    /// Group normalization apply, SiLU and this convolution in one graph run
+    /// on one BF16 image, so the two intermediate tensors never leave the
+    /// device. Per channel the graph computes `subtraction(x, mean)`,
+    /// `multiplication` by `rstd`, `multiplication` by `weight` and `addition`
+    /// of `bias` (each a `[1, c, 1, 1]` BF16 placeholder), every step on
+    /// `castTensor:Float32` operands with the result `castTensor:BFloat16`,
+    /// then SiLU as in [`silu_bf16`] (`castTensor:Float32`,
+    /// `multiplication(f, sigmoid(f))`, `castTensor:BFloat16`), then the
+    /// convolution and bias addition of [`Conv2d::apply`].
+    ///
+    /// With `statistics_groups`, the output's group statistics are returned
+    /// as in [`Conv2d::apply_with_group_statistics`]; otherwise the two
+    /// statistics vectors are empty. Returns `(output, mean, variance)`.
+    pub fn apply_normalized(
+        &self,
+        input: &[f32],
+        geometry: &Conv2dInput,
+        norm: &ChannelNorm<'_>,
+        statistics_groups: Option<usize>,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let [co, ci, _, _] = self.shape;
+        let x = [geometry.batch, ci, geometry.height, geometry.width];
+        check_len("convolution input", input, &x)?;
+        for values in [norm.mean, norm.rstd, norm.weight, norm.bias] {
+            check_len("channel normalization", values, &[ci])?;
+        }
+        let [oh, ow] = self.output_extent(geometry)?;
+        count(&[geometry.batch, co, oh, ow])?;
+        if geometry.batch != 1
+            || self.precision != Precision::Bf16
+            || statistics_groups.is_some_and(|g| g == 0 || !co.is_multiple_of(g))
+        {
+            return Err(Error::InvalidShape(format!(
+                "normalized convolution {x:?} with groups {statistics_groups:?}"
+            )));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            imp::conv2d_normalized(self, input, geometry, [oh, ow], norm, statistics_groups)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(Error::Unsupported)
+        }
+    }
+}
+
+/// Per-channel normalization terms for [`Conv2d::apply_normalized`]: the
+/// group mean and reciprocal standard deviation expanded to channels, and the
+/// learned weight and bias. Each has one value per input channel.
+pub struct ChannelNorm<'a> {
+    pub mean: &'a [f32],
+    pub rstd: &'a [f32],
+    pub weight: &'a [f32],
+    pub bias: &'a [f32],
 }
 
 /// Mean and variance (population) of `input` over `axes`, from one cached
@@ -718,7 +774,7 @@ mod imp {
         MPSGraphTensorNamedDataLayout,
     };
 
-    use super::{Bf16Linear, Conv2d, Conv2dInput, Convolution, Precision};
+    use super::{Bf16Linear, ChannelNorm, Conv2d, Conv2dInput, Convolution, Precision};
     use crate::graph::{lock, CachedGraph};
     use crate::tensor::{f32_bytes, f32_bytes_mut, try_zeroed, u16_bytes, u16_bytes_mut};
     use crate::{
@@ -1316,6 +1372,124 @@ mod imp {
         })
     }
 
+    pub(super) fn conv2d_normalized(
+        layer: &Conv2d,
+        input: &[f32],
+        geometry: &Conv2dInput,
+        [oh, ow]: [usize; 2],
+        norm: &ChannelNorm<'_>,
+        groups: Option<usize>,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let [co, ci, kh, kw] = layer.shape;
+        let xs = [1, ci, geometry.height, geometry.width];
+        let per_channel = [1, ci, 1, 1];
+        let ([sy, sx], [py, px]) = (geometry.stride, geometry.padding);
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let x = bf16_buffer(context, input, &xs)?;
+            let terms = [norm.mean, norm.rstd, norm.weight, norm.bias]
+                .map(|values| bf16_buffer(context, values, &per_channel));
+            let [mean, rstd, weight, bias] = terms;
+            let (mean, rstd, weight, bias) = (mean?, rstd?, weight?, bias?);
+            let key = format!(
+                "conv2d.normalized:{xs:?}:{:?}:{sy}:{sx}:{py}:{px}:{groups:?}",
+                layer.shape
+            );
+            let entry = GRAPHS.get_or_build(&key, |g| {
+                let xt = placeholder(g, &xs, DataType::BF16);
+                let [mt, rt, nwt, nbt] =
+                    [(); 4].map(|_| placeholder(g, &per_channel, DataType::BF16));
+                let wt = placeholder(g, &[co, ci, kh, kw], DataType::BF16);
+                let bt = placeholder(g, &[1, co, 1, 1], DataType::BF16);
+                // SAFETY: the descriptor takes plain integers; tensors belong
+                // to this graph, broadcast per channel, match the NCHW/OIHW
+                // layouts, and the reshape keeps the element count.
+                let mut outputs = unsafe {
+                    // Each step is computed in Float32 and narrowed to BF16 before
+                    // the next, so no two steps can be contracted into one rounding.
+                    let f32 = DataType::F32.mps();
+                    let bf16 = DataType::BF16.mps();
+                    let wide_of = |t: &MPSGraphTensor| g.castTensor_toType_name(t, f32, None);
+                    // MPSGraph removes a Float32 → BF16 → Float32 cast pair, so the
+                    // narrowed value passes through a UInt16 reinterpretation, which
+                    // it must keep.
+                    let narrow = |t: &MPSGraphTensor| {
+                        let rounded = g.castTensor_toType_name(t, bf16, None);
+                        let bits =
+                            g.reinterpretCastTensor_toType_name(&rounded, MPSDataType::UInt16, None);
+                        g.reinterpretCastTensor_toType_name(&bits, bf16, None)
+                    };
+                    let centred = narrow(&g.subtractionWithPrimaryTensor_secondaryTensor_name(
+                        &wide_of(&xt),
+                        &wide_of(&mt),
+                        None,
+                    ));
+                    let scaled = narrow(&g.multiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &wide_of(&centred),
+                        &wide_of(&rt),
+                        None,
+                    ));
+                    let weighted = narrow(&g.multiplicationWithPrimaryTensor_secondaryTensor_name(
+                        &wide_of(&scaled),
+                        &wide_of(&nwt),
+                        None,
+                    ));
+                    let normalized = narrow(&g.additionWithPrimaryTensor_secondaryTensor_name(
+                        &wide_of(&weighted),
+                        &wide_of(&nbt),
+                        None,
+                    ));
+                    let wide = wide_of(&normalized);
+                    let sigmoid = g.sigmoidWithTensor_name(&wide, None);
+                    let silu =
+                        g.multiplicationWithPrimaryTensor_secondaryTensor_name(&wide, &sigmoid, None);
+                    let active = g.castTensor_toType_name(&silu, DataType::BF16.mps(), None);
+                    let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
+                        sx, sy, 1, 1, 1, px, px, py, py,
+                        MPSGraphPaddingStyle::Explicit,
+                        MPSGraphTensorNamedDataLayout::NCHW,
+                        MPSGraphTensorNamedDataLayout::OIHW,
+                    )
+                    .ok_or_else(|| Error::Graph("convolution 2D descriptor".into()))?;
+                    let conv = g.convolution2DWithSourceTensor_weightsTensor_descriptor_name(
+                        &active, &wt, &d, None,
+                    );
+                    vec![g.additionWithPrimaryTensor_secondaryTensor_name(&conv, &bt, None)]
+                };
+                if let Some(groups) = groups {
+                    let grouped = [1, groups, co / groups * oh * ow];
+                    let reduce = shape_array(&[2]);
+                    // SAFETY: as above.
+                    unsafe {
+                        let flat = g.reshapeTensor_withShape_name(
+                            &outputs[0],
+                            &shape_array(&grouped),
+                            None,
+                        );
+                        let wide = g.castTensor_toType_name(&flat, DataType::F32.mps(), None);
+                        outputs.push(g.meanOfTensor_axes_name(&wide, &reduce, None));
+                        outputs.push(g.varianceOfTensor_axes_name(&flat, &reduce, None));
+                    }
+                }
+                Ok((vec![xt, mt, rt, nwt, nbt, wt, bt], outputs))
+            })?;
+            let graph = lock(&entry);
+            let results = graph.run(
+                context,
+                &[&x, &mean, &rstd, &weight, &bias, &layer.weight, &layer.bias],
+            )?;
+            let output = read(&results[0], co * oh * ow, Precision::Bf16)?;
+            match groups {
+                Some(groups) => Ok((
+                    output,
+                    read(&results[1], groups, Precision::F32)?,
+                    read(&results[2], groups, Precision::Bf16)?,
+                )),
+                None => Ok((output, Vec::new(), Vec::new())),
+            }
+        })
+    }
+
     pub(super) fn mean_f32_variance_bf16(
         input: &[f32],
         shape: &[usize],
@@ -1452,6 +1626,96 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic BF16-representable values in about `[-scale, scale]`.
+    #[cfg(target_os = "macos")]
+    fn noise(count: usize, seed: u32, scale: f32) -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let unit = (state >> 8) as f32 / (1u32 << 24) as f32 * 2. - 1.;
+                crate::bf16::to_f32(crate::bf16::from_f32(unit * scale))
+            })
+            .collect()
+    }
+
+    /// The fused graph must equal the staged operations it replaces: host
+    /// normalization with a BF16 rounding after every step, [`silu_bf16`],
+    /// then [`Conv2d::apply`].
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs a Metal device"]
+    fn normalized_convolution_equals_staged_operations() {
+        let round = |v: f32| crate::bf16::to_f32(crate::bf16::from_f32(v));
+        let (c, h, w) = (64usize, 24usize, 40usize);
+        let x = noise(c * h * w, 1, 6.);
+        let geometry = Conv2dInput {
+            batch: 1,
+            height: h,
+            width: w,
+            stride: [1; 2],
+            padding: [1; 2],
+        };
+        let identity_terms = (vec![0f32; c], vec![1f32; c], vec![1f32; c], vec![0f32; c]);
+        let learned_terms = (
+            noise(c, 2, 0.5),
+            noise(c, 3, 1.).iter().map(|v| round(v.abs() + 0.5)).collect(),
+            noise(c, 4, 2.),
+            noise(c, 5, 1.),
+        );
+        let mut centre = vec![0f32; c * c * 9];
+        for i in 0..c {
+            centre[(i * c + i) * 9 + 4] = 1.;
+        }
+        let identity_conv = Conv2d::new(&centre, &vec![0.; c], [c, c, 3, 3], Precision::Bf16)
+            .unwrap();
+        let learned_conv = Conv2d::new(
+            &noise(c * c * 9, 6, 0.05),
+            &noise(c, 7, 0.1),
+            [c, c, 3, 3],
+            Precision::Bf16,
+        )
+        .unwrap();
+        let mut failures = Vec::new();
+        for (label, terms, conv) in [
+            ("SiLU alone", &identity_terms, &identity_conv),
+            ("normalization and SiLU", &learned_terms, &identity_conv),
+            ("SiLU and convolution", &identity_terms, &learned_conv),
+            ("all three", &learned_terms, &learned_conv),
+        ] {
+            let (mean, rstd, weight, bias) = terms;
+            let normalized: Vec<f32> = x
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let ch = i / (h * w);
+                    round(round(round(round(v - mean[ch]) * rstd[ch]) * weight[ch]) + bias[ch])
+                })
+                .collect();
+            let active = silu_bf16(&normalized, c, h * w).unwrap();
+            let staged = conv.apply(&active, &geometry).unwrap();
+            let staged_statistics =
+                mean_f32_variance_bf16(&staged, &[1, 32, c / 32 * h * w], &[2]).unwrap();
+            let norm = ChannelNorm {
+                mean,
+                rstd,
+                weight,
+                bias,
+            };
+            let (fused, means, variances) =
+                conv.apply_normalized(&x, &geometry, &norm, Some(32)).unwrap();
+            let differing = fused
+                .iter()
+                .zip(&staged)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            if differing != 0 || (means, variances) != staged_statistics {
+                failures.push(format!("{label}: {differing} of {} values differ", fused.len()));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
 
     #[test]
     fn convolution_geometry() {
