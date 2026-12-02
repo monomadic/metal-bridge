@@ -866,6 +866,9 @@ pub fn avg_pool2d(
 }
 
 #[cfg(target_os = "macos")]
+pub mod chain;
+
+#[cfg(target_os = "macos")]
 mod imp {
     use std::sync::LazyLock;
 
@@ -959,7 +962,7 @@ mod imp {
         }
     }
 
-    fn read(data: &TensorData, count: usize, precision: Precision) -> Result<Vec<f32>> {
+    pub(super) fn read(data: &TensorData, count: usize, precision: Precision) -> Result<Vec<f32>> {
         let _span = crate::profile::span("bridge.read");
         let mut values = try_zeroed::<f32>(count)?;
         match precision {
