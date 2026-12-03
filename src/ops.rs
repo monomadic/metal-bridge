@@ -696,6 +696,71 @@ impl Conv2d {
     }
 }
 
+/// A residual block as one graph: [`Conv2d::apply_stage`] with `norm` around
+/// `first`, then a second stage around `second` whose normalization takes the
+/// first convolution's group statistics inside the graph, with `input` as the
+/// residual (through `shortcut`, if any).
+pub struct ResidualBlock<'a> {
+    pub norm: ChannelNorm<'a>,
+    pub first: &'a Conv2d,
+    /// The second normalization's learned weight and bias, one per channel.
+    pub weight: &'a [f32],
+    pub bias: &'a [f32],
+    pub second: &'a Conv2d,
+    pub shortcut: Option<&'a Conv2d>,
+    /// Normalization groups of the first convolution's output.
+    pub groups: usize,
+    /// Return the output's statistics over the same number of groups.
+    pub statistics: bool,
+}
+
+/// Run `block` on `input` in one graph run. The values equal two
+/// [`Conv2d::apply_stage`] runs where the caller turns the first run's
+/// statistics into the second's terms: the mean narrowed to BF16, and the
+/// reciprocal of the Float32 square root of the BF16 variance plus 1e-6 held
+/// to BF16, the quotient narrowed to BF16. Returns `(output, mean, variance)`
+/// as [`Conv2d::apply_stage`] does.
+pub fn residual_block(
+    input: &DeviceBf16,
+    block: &ResidualBlock<'_>,
+) -> Result<(DeviceBf16, Vec<f32>, Vec<f32>)> {
+    let [batch, channels, height, width] = input.shape;
+    let invalid = || Error::InvalidShape(format!("residual block on {:?}", input.shape));
+    for values in [block.norm.mean, block.norm.rstd, block.norm.weight, block.norm.bias] {
+        check_len("channel normalization", values, &[channels])?;
+    }
+    let co = block.first.shape[0];
+    for values in [block.weight, block.bias] {
+        check_len("channel normalization", values, &[co])?;
+    }
+    count(&[1, co, height, width])?;
+    let shortcut_fits = match block.shortcut {
+        Some(shortcut) => {
+            shortcut.precision == Precision::Bf16 && shortcut.shape == [co, channels, 1, 1]
+        }
+        None => co == channels,
+    };
+    if batch != 1
+        || block.first.shape != [co, channels, 3, 3]
+        || block.second.shape != [co, co, 3, 3]
+        || block.first.precision != Precision::Bf16
+        || block.second.precision != Precision::Bf16
+        || !shortcut_fits
+        || block.groups == 0
+        || !co.is_multiple_of(block.groups)
+    {
+        return Err(invalid());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        imp::residual_block(input, block)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
 /// A BF16 `[1, channels, height, width]` image held on the Metal device
 /// between graph runs, so a chain of stages never copies it to the host.
 pub struct DeviceBf16 {
@@ -882,7 +947,8 @@ mod imp {
     };
 
     use super::{
-        Bf16Linear, Conv2d, Conv2dInput, Convolution, DeviceBf16, Precision, Prepare, Stage,
+        Bf16Linear, Conv2d, Conv2dInput, Convolution, DeviceBf16, Precision, Prepare,
+        ResidualBlock, Stage,
     };
     use crate::graph::{lock, CachedGraph};
     use crate::tensor::{f32_bytes, f32_bytes_mut, try_zeroed, u16_bytes, u16_bytes_mut};
@@ -1694,6 +1760,164 @@ mod imp {
         })
     }
 
+    pub(super) fn residual_block(
+        input: &DeviceBf16,
+        block: &ResidualBlock<'_>,
+    ) -> Result<(DeviceBf16, Vec<f32>, Vec<f32>)> {
+        let xs = input.shape;
+        let [_, ci, h, w] = xs;
+        let co = block.first.shape[0];
+        let (groups, statistics) = (block.groups, block.statistics);
+        let shortcut = block.shortcut.is_some();
+        let context = Context::shared()?;
+        autoreleasepool(|_| {
+            let norm = &block.norm;
+            let mut terms = [norm.mean, norm.rstd, norm.weight, norm.bias]
+                .into_iter()
+                .map(|values| bf16_buffer(context, values, &[1, ci, 1, 1]))
+                .collect::<Result<Vec<_>>>()?;
+            for values in [block.weight, block.bias] {
+                terms.push(bf16_buffer(context, values, &[1, co, 1, 1])?);
+            }
+            let key = format!("conv2d.block:{xs:?}:{co}:{shortcut}:{groups}:{statistics}");
+            let entry = GRAPHS.get_or_build(&key, |g| {
+                let bf16 = DataType::BF16.mps();
+                // SAFETY (every unsafe block below): the tensors belong to this
+                // graph, operands broadcast or have equal shapes, descriptors
+                // take plain integers in the NCHW/OIHW layouts, and each
+                // reshape keeps the element count.
+                let wide = |t: &MPSGraphTensor| unsafe {
+                    g.castTensor_toType_name(t, DataType::F32.mps(), None)
+                };
+                let keep = |t: &MPSGraphTensor| unsafe {
+                    let bits = g.reinterpretCastTensor_toType_name(t, MPSDataType::UInt16, None);
+                    g.reinterpretCastTensor_toType_name(&bits, bf16, None)
+                };
+                let narrow = |t: &MPSGraphTensor| {
+                    let rounded = unsafe { g.castTensor_toType_name(t, bf16, None) };
+                    keep(&rounded)
+                };
+                let reshape = |t: &MPSGraphTensor, shape: &[usize]| unsafe {
+                    g.reshapeTensor_withShape_name(t, &shape_array(shape), None)
+                };
+                let scalar = |value: f64| unsafe {
+                    g.constantWithScalar_dataType(value, DataType::F32.mps())
+                };
+                let binary = |op: u8, a: &MPSGraphTensor, b: &MPSGraphTensor| unsafe {
+                    match op {
+                        b'-' => g.subtractionWithPrimaryTensor_secondaryTensor_name(a, b, None),
+                        b'*' => g.multiplicationWithPrimaryTensor_secondaryTensor_name(a, b, None),
+                        b'/' => g.divisionWithPrimaryTensor_secondaryTensor_name(a, b, None),
+                        _ => g.additionWithPrimaryTensor_secondaryTensor_name(a, b, None),
+                    }
+                };
+                let step = |op: u8, a: &MPSGraphTensor, b: &MPSGraphTensor| {
+                    narrow(&binary(op, &wide(a), &wide(b)))
+                };
+                let silu = |normalized: &MPSGraphTensor| unsafe {
+                    let f = wide(normalized);
+                    let sigmoid = g.sigmoidWithTensor_name(&f, None);
+                    g.castTensor_toType_name(&binary(b'*', &f, &sigmoid), bf16, None)
+                };
+                let mut inputs = Vec::new();
+                let mut feed = |shape: &[usize]| {
+                    let t = placeholder(g, shape, DataType::BF16);
+                    inputs.push(t.clone());
+                    t
+                };
+                let xt = feed(&xs);
+                let [mt, rt, wt, bt] = [(); 4].map(|_| feed(&[1, ci, 1, 1]));
+                let [wt2, bt2] = [(); 2].map(|_| feed(&[1, co, 1, 1]));
+                let mut convolve = |x: &MPSGraphTensor,
+                                    shape: [usize; 4],
+                                    padding: usize|
+                 -> Result<Retained<MPSGraphTensor>> {
+                    let (kernel, bias) = (feed(&shape), feed(&[1, shape[0], 1, 1]));
+                    unsafe {
+                        let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
+                            1, 1, 1, 1, 1, padding, padding, padding, padding,
+                            MPSGraphPaddingStyle::Explicit,
+                            MPSGraphTensorNamedDataLayout::NCHW,
+                            MPSGraphTensorNamedDataLayout::OIHW,
+                        )
+                        .ok_or_else(|| Error::Graph("convolution 2D descriptor".into()))?;
+                        let conv = g.convolution2DWithSourceTensor_weightsTensor_descriptor_name(
+                            x, &kernel, &d, None,
+                        );
+                        Ok(g.additionWithPrimaryTensor_secondaryTensor_name(&conv, &bias, None))
+                    }
+                };
+                // Group mean (Float32 reduction) and variance (BF16 reduction).
+                let moments = |t: &MPSGraphTensor| unsafe {
+                    let flat = reshape(t, &[1, groups, co / groups * h * w]);
+                    let reduce = shape_array(&[2]);
+                    (
+                        g.meanOfTensor_axes_name(&wide(&flat), &reduce, None),
+                        g.varianceOfTensor_axes_name(&flat, &reduce, None),
+                    )
+                };
+
+                let normalized = step(
+                    b'+',
+                    &step(b'*', &step(b'*', &step(b'-', &xt, &mt), &rt), &wt),
+                    &bt,
+                );
+                let inner = convolve(&silu(&normalized), [co, ci, 3, 3], 1)?;
+                let inner = keep(&inner);
+                let (mean, variance) = moments(&inner);
+                let mean = narrow(&mean);
+                let shifted = narrow(&binary(b'+', &wide(&keep(&variance)), &scalar(1e-6)));
+                let root = unsafe { g.squareRootWithTensor_name(&wide(&shifted), None) };
+                let rstd = narrow(&binary(b'/', &scalar(1.), &root));
+                let grouped = [1, groups, co / groups, h, w];
+                let per_group = [1, groups, 1, 1, 1];
+                let centred = step(b'-', &reshape(&inner, &grouped), &reshape(&mean, &per_group));
+                let scaled = step(b'*', &centred, &reshape(&rstd, &per_group));
+                let scaled = reshape(&scaled, &[1, co, h, w]);
+                let normalized = step(b'+', &step(b'*', &scaled, &wt2), &bt2);
+                let y = convolve(&silu(&normalized), [co, co, 3, 3], 1)?;
+                let side = if shortcut {
+                    let projected = convolve(&xt, [co, ci, 1, 1], 0)?;
+                    keep(&projected)
+                } else {
+                    xt
+                };
+                let y = step(b'+', &side, &keep(&y));
+                let mut outputs = vec![y];
+                if statistics {
+                    let (mean, variance) = moments(&outputs[0]);
+                    outputs.extend([mean, variance]);
+                }
+                drop(convolve);
+                drop(feed);
+                Ok((inputs, outputs))
+            })?;
+            let mut feeds: Vec<&TensorData> = vec![&input.data];
+            feeds.extend(terms.iter().map(|t| &**t));
+            for layer in [Some(block.first), Some(block.second), block.shortcut].into_iter().flatten() {
+                feeds.extend([&*layer.weight, &*layer.bias]);
+            }
+            let mut results = {
+                let graph = lock(&entry);
+                graph.run(context, &feeds)?
+            };
+            let (mean, variance) = if statistics {
+                (
+                    read(&results[1], groups, Precision::F32)?,
+                    read(&results[2], groups, Precision::Bf16)?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let output = DeviceBf16 {
+                shape: [1, co, h, w],
+                data: results.swap_remove(0),
+                _graph: Some(entry),
+            };
+            Ok((output, mean, variance))
+        })
+    }
+
     pub(super) fn mean_f32_variance_bf16(
         input: &[f32],
         shape: &[usize],
@@ -1842,6 +2066,65 @@ mod tests {
                 crate::bf16::to_f32(crate::bf16::from_f32(unit * scale))
             })
             .collect()
+    }
+
+    /// [`residual_block`] against two [`Conv2d::apply_stage`] runs with the
+    /// statistics turned into terms on the host, with and without a shortcut.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs a Metal device"]
+    fn residual_block_equals_two_stages() {
+        let round = |v: f32| crate::bf16::to_f32(crate::bf16::from_f32(v));
+        let conv = |ci: usize, co: usize, k: usize, seed| {
+            Conv2d::new(
+                &noise(co * ci * k * k, seed, 0.05),
+                &noise(co, seed + 1, 0.1),
+                [co, ci, k, k],
+                Precision::Bf16,
+            )
+            .unwrap()
+        };
+        for (ci, co, h, w) in [(64usize, 64usize, 24usize, 40usize), (64, 128, 26, 16)] {
+            let x = DeviceBf16::upload(&noise(ci * h * w, 1, 6.), [1, ci, h, w]).unwrap();
+            let rstd: Vec<f32> = noise(ci, 3, 1.).iter().map(|v| round(v.abs() + 0.5)).collect();
+            let (mean, weight, bias) = (noise(ci, 2, 0.5), noise(ci, 4, 2.), noise(ci, 5, 1.));
+            let (weight2, bias2) = (noise(co, 6, 2.), noise(co, 7, 1.));
+            let (first, second) = (conv(ci, co, 3, 8), conv(co, co, 3, 10));
+            let shortcut = (ci != co).then(|| conv(ci, co, 1, 12));
+            let norm = || ChannelNorm { mean: &mean, rstd: &rstd, weight: &weight, bias: &bias };
+            let stage = |norm, residual| Stage {
+                norm: Some(norm),
+                prepare: Prepare::None,
+                stride: 1,
+                padding: 1,
+                residual,
+                statistics_groups: Some(32),
+            };
+            let (inner, means, variances) = first.apply_stage(&x, &stage(norm(), None)).unwrap();
+            let per = co / 32;
+            let mean2: Vec<f32> = (0..co).map(|ch| round(means[ch / per])).collect();
+            let rstd2: Vec<f32> = (0..co)
+                .map(|ch| round(1. / round(variances[ch / per] + 1e-6).sqrt()))
+                .collect();
+            let norm2 = ChannelNorm { mean: &mean2, rstd: &rstd2, weight: &weight2, bias: &bias2 };
+            let residual = Residual { input: &x, shortcut: shortcut.as_ref() };
+            let staged = second.apply_stage(&inner, &stage(norm2, Some(residual))).unwrap();
+            let block = ResidualBlock {
+                norm: norm(),
+                first: &first,
+                weight: &weight2,
+                bias: &bias2,
+                second: &second,
+                shortcut: shortcut.as_ref(),
+                groups: 32,
+                statistics: true,
+            };
+            let fused = residual_block(&x, &block).unwrap();
+            let (a, b) = (fused.0.download().unwrap(), staged.0.download().unwrap());
+            let differing = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(differing, 0, "{ci} to {co} channels: of {} values", a.len());
+            assert_eq!((fused.1, fused.2), (staged.1, staged.2));
+        }
     }
 
     /// A stage graph must equal the staged operations it replaces: host
