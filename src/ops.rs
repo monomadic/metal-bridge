@@ -696,64 +696,112 @@ impl Conv2d {
     }
 }
 
-/// A residual block as one graph: [`Conv2d::apply_stage`] with `norm` around
-/// `first`, then a second stage around `second` whose normalization takes the
-/// first convolution's group statistics inside the graph, with `input` as the
-/// residual (through `shortcut`, if any).
-pub struct ResidualBlock<'a> {
-    pub norm: ChannelNorm<'a>,
-    pub first: &'a Conv2d,
-    /// The second normalization's learned weight and bias, one per channel.
-    pub weight: &'a [f32],
-    pub bias: &'a [f32],
-    pub second: &'a Conv2d,
-    pub shortcut: Option<&'a Conv2d>,
-    /// Normalization groups of the first convolution's output.
-    pub groups: usize,
-    /// Return the output's statistics over the same number of groups.
-    pub statistics: bool,
+/// One step of a [`tile_chain`] graph.
+pub enum TileStep<'a> {
+    /// `prepare`, then the convolution and its bias: [`Conv2d::apply_stage`]
+    /// with no normalization and no residual.
+    Conv {
+        layer: &'a Conv2d,
+        prepare: Prepare,
+        stride: usize,
+        padding: usize,
+    },
+    /// A residual block: group normalization (learned `weight`, `bias`), SiLU
+    /// and `first`; the same with `weight2`, `bias2` around `second`; then
+    /// the block's input added, through `shortcut` if it has one.
+    Block {
+        weight: &'a [f32],
+        bias: &'a [f32],
+        first: &'a Conv2d,
+        weight2: &'a [f32],
+        bias2: &'a [f32],
+        second: &'a Conv2d,
+        shortcut: Option<&'a Conv2d>,
+    },
+    /// Group normalization, SiLU and a convolution.
+    Out {
+        weight: &'a [f32],
+        bias: &'a [f32],
+        layer: &'a Conv2d,
+    },
 }
 
-/// Run `block` on `input` in one graph run. The values equal two
-/// [`Conv2d::apply_stage`] runs where the caller turns the first run's
-/// statistics into the second's terms: the mean narrowed to BF16, and the
-/// reciprocal of the Float32 square root of the BF16 variance plus 1e-6 held
-/// to BF16, the quotient narrowed to BF16. Returns `(output, mean, variance)`
-/// as [`Conv2d::apply_stage`] does.
-pub fn residual_block(
-    input: &DeviceBf16,
-    block: &ResidualBlock<'_>,
-) -> Result<(DeviceBf16, Vec<f32>, Vec<f32>)> {
-    let [batch, channels, height, width] = input.shape;
-    let invalid = || Error::InvalidShape(format!("residual block on {:?}", input.shape));
-    for values in [block.norm.mean, block.norm.rstd, block.norm.weight, block.norm.bias] {
-        check_len("channel normalization", values, &[channels])?;
+/// A run of VAE tile steps as one graph. Every normalization takes its group
+/// statistics inside the graph.
+pub struct TileChain<'a> {
+    pub steps: &'a [TileStep<'a>],
+    /// Normalization groups.
+    pub groups: usize,
+}
+
+/// Run `chain` on `input` in one graph run. The values equal one
+/// [`Conv2d::apply_stage`] run per convolution where the caller turns each
+/// run's statistics into the next normalization's terms: the Float32 group
+/// mean narrowed to BF16, and the reciprocal of the Float32 square root of
+/// the BF16 group variance plus 1e-6 held to BF16, the quotient narrowed to
+/// BF16.
+pub fn tile_chain(input: &DeviceBf16, chain: &TileChain<'_>) -> Result<DeviceBf16> {
+    let [batch, mut c, mut h, mut w] = input.shape;
+    let invalid = |at: usize| Error::InvalidShape(format!("tile step {at} on {:?}", input.shape));
+    if batch != 1 || chain.groups == 0 || chain.steps.is_empty() {
+        return Err(invalid(0));
     }
-    let co = block.first.shape[0];
-    for values in [block.weight, block.bias] {
-        check_len("channel normalization", values, &[co])?;
-    }
-    count(&[1, co, height, width])?;
-    let shortcut_fits = match block.shortcut {
-        Some(shortcut) => {
-            shortcut.precision == Precision::Bf16 && shortcut.shape == [co, channels, 1, 1]
-        }
-        None => co == channels,
+    let bf16 = |layer: &Conv2d| layer.precision == Precision::Bf16;
+    let normalized = |c: usize, terms: [&[f32]; 2]| {
+        c.is_multiple_of(chain.groups) && terms.iter().all(|t| t.len() == c)
     };
-    if batch != 1
-        || block.first.shape != [co, channels, 3, 3]
-        || block.second.shape != [co, co, 3, 3]
-        || block.first.precision != Precision::Bf16
-        || block.second.precision != Precision::Bf16
-        || !shortcut_fits
-        || block.groups == 0
-        || !co.is_multiple_of(block.groups)
-    {
-        return Err(invalid());
+    for (at, step) in chain.steps.iter().enumerate() {
+        match *step {
+            TileStep::Conv { layer, prepare, stride, padding } => {
+                let [pc, ph, pw] = match prepare {
+                    Prepare::None => [c, h, w],
+                    Prepare::PixelShuffle if c.is_multiple_of(4) => [c / 4, h * 2, w * 2],
+                    Prepare::PadBottomRight => [c, h + 1, w + 1],
+                    Prepare::PixelShuffle => return Err(invalid(at)),
+                };
+                if !bf16(layer) || layer.shape[1] != pc {
+                    return Err(invalid(at));
+                }
+                let geometry = Conv2dInput {
+                    batch: 1,
+                    height: ph,
+                    width: pw,
+                    stride: [stride; 2],
+                    padding: [padding; 2],
+                };
+                let [oh, ow] = layer.output_extent(&geometry)?;
+                (c, h, w) = (layer.shape[0], oh, ow);
+            }
+            TileStep::Block { weight, bias, first, weight2, bias2, second, shortcut } => {
+                let co = first.shape[0];
+                let shortcut_fits = match shortcut {
+                    Some(shortcut) => bf16(shortcut) && shortcut.shape == [co, c, 1, 1],
+                    None => co == c,
+                };
+                if !normalized(c, [weight, bias])
+                    || !normalized(co, [weight2, bias2])
+                    || first.shape != [co, c, 3, 3]
+                    || second.shape != [co, co, 3, 3]
+                    || !bf16(first)
+                    || !bf16(second)
+                    || !shortcut_fits
+                {
+                    return Err(invalid(at));
+                }
+                c = co;
+            }
+            TileStep::Out { weight, bias, layer } => {
+                if !normalized(c, [weight, bias]) || !bf16(layer) || layer.shape[1..] != [c, 3, 3] {
+                    return Err(invalid(at));
+                }
+                c = layer.shape[0];
+            }
+        }
+        count(&[1, c, h, w])?;
     }
     #[cfg(target_os = "macos")]
     {
-        imp::residual_block(input, block)
+        imp::tile_chain(input, chain, [1, c, h, w])
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -948,7 +996,7 @@ mod imp {
 
     use super::{
         Bf16Linear, Conv2d, Conv2dInput, Convolution, DeviceBf16, Precision, Prepare,
-        ResidualBlock, Stage,
+        Stage, TileChain, TileStep,
     };
     use crate::graph::{lock, CachedGraph};
     use crate::tensor::{f32_bytes, f32_bytes_mut, try_zeroed, u16_bytes, u16_bytes_mut};
@@ -1760,35 +1808,61 @@ mod imp {
         })
     }
 
-    pub(super) fn residual_block(
+    pub(super) fn tile_chain(
         input: &DeviceBf16,
-        block: &ResidualBlock<'_>,
-    ) -> Result<(DeviceBf16, Vec<f32>, Vec<f32>)> {
+        chain: &TileChain<'_>,
+        output: [usize; 4],
+    ) -> Result<DeviceBf16> {
         let xs = input.shape;
-        let [_, ci, h, w] = xs;
-        let co = block.first.shape[0];
-        let (groups, statistics) = (block.groups, block.statistics);
-        let shortcut = block.shortcut.is_some();
+        let groups = chain.groups;
         let context = Context::shared()?;
         autoreleasepool(|_| {
-            let norm = &block.norm;
-            let mut terms = [norm.mean, norm.rstd, norm.weight, norm.bias]
-                .into_iter()
-                .map(|values| bf16_buffer(context, values, &[1, ci, 1, 1]))
-                .collect::<Result<Vec<_>>>()?;
-            for values in [block.weight, block.bias] {
-                terms.push(bf16_buffer(context, values, &[1, co, 1, 1])?);
+            // Feeds in the order the builder makes its placeholders: the input,
+            // the known terms, then each step's normalization terms and layers.
+            let mut hosted = Vec::new();
+            let mut order: Vec<std::result::Result<usize, &Conv2d>> = Vec::new();
+            let mut term = |values: &[f32], order: &mut Vec<_>| -> Result<()> {
+                hosted.push(bf16_buffer(context, values, &[1, values.len(), 1, 1])?);
+                order.push(Ok(hosted.len() - 1));
+                Ok(())
+            };
+            let mut key = format!("conv2d.tile:{xs:?}:{groups}");
+            for step in chain.steps {
+                match *step {
+                    TileStep::Conv { layer, prepare, stride, padding } => {
+                        order.push(Err(layer));
+                        key += &format!(":c{:?}{prepare:?}{stride}{padding}", layer.shape);
+                    }
+                    TileStep::Block { weight, bias, first, weight2, bias2, second, shortcut } => {
+                        term(weight, &mut order)?;
+                        term(bias, &mut order)?;
+                        order.push(Err(first));
+                        term(weight2, &mut order)?;
+                        term(bias2, &mut order)?;
+                        order.push(Err(second));
+                        order.extend(shortcut.map(Err));
+                        key += &format!(":b{}{}", first.shape[0], shortcut.is_some());
+                    }
+                    TileStep::Out { weight, bias, layer } => {
+                        term(weight, &mut order)?;
+                        term(bias, &mut order)?;
+                        order.push(Err(layer));
+                        key += &format!(":o{:?}", layer.shape);
+                    }
+                }
             }
-            let key = format!("conv2d.block:{xs:?}:{co}:{shortcut}:{groups}:{statistics}");
             let entry = GRAPHS.get_or_build(&key, |g| {
                 let bf16 = DataType::BF16.mps();
                 // SAFETY (every unsafe block below): the tensors belong to this
                 // graph, operands broadcast or have equal shapes, descriptors
                 // take plain integers in the NCHW/OIHW layouts, and each
-                // reshape keeps the element count.
+                // reshape or shuffle keeps the element count.
                 let wide = |t: &MPSGraphTensor| unsafe {
                     g.castTensor_toType_name(t, DataType::F32.mps(), None)
                 };
+                // MPSGraph removes a Float32 → BF16 → Float32 cast pair and may
+                // merge adjacent BF16 steps; a UInt16 reinterpretation keeps the
+                // BF16 value, as a tensor crossing between graph runs would.
                 let keep = |t: &MPSGraphTensor| unsafe {
                     let bits = g.reinterpretCastTensor_toType_name(t, MPSDataType::UInt16, None);
                     g.reinterpretCastTensor_toType_name(&bits, bf16, None)
@@ -1814,28 +1888,21 @@ mod imp {
                 let step = |op: u8, a: &MPSGraphTensor, b: &MPSGraphTensor| {
                     narrow(&binary(op, &wide(a), &wide(b)))
                 };
-                let silu = |normalized: &MPSGraphTensor| unsafe {
-                    let f = wide(normalized);
-                    let sigmoid = g.sigmoidWithTensor_name(&f, None);
-                    g.castTensor_toType_name(&binary(b'*', &f, &sigmoid), bf16, None)
-                };
-                let mut inputs = Vec::new();
-                let mut feed = |shape: &[usize]| {
+                let inputs = std::cell::RefCell::new(Vec::new());
+                let feed = |shape: &[usize]| {
                     let t = placeholder(g, shape, DataType::BF16);
-                    inputs.push(t.clone());
+                    inputs.borrow_mut().push(t.clone());
                     t
                 };
-                let xt = feed(&xs);
-                let [mt, rt, wt, bt] = [(); 4].map(|_| feed(&[1, ci, 1, 1]));
-                let [wt2, bt2] = [(); 2].map(|_| feed(&[1, co, 1, 1]));
-                let mut convolve = |x: &MPSGraphTensor,
-                                    shape: [usize; 4],
-                                    padding: usize|
+                let convolve = |x: &MPSGraphTensor,
+                                shape: [usize; 4],
+                                stride: usize,
+                                padding: usize|
                  -> Result<Retained<MPSGraphTensor>> {
                     let (kernel, bias) = (feed(&shape), feed(&[1, shape[0], 1, 1]));
                     unsafe {
                         let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
-                            1, 1, 1, 1, 1, padding, padding, padding, padding,
+                            stride, stride, 1, 1, 1, padding, padding, padding, padding,
                             MPSGraphPaddingStyle::Explicit,
                             MPSGraphTensorNamedDataLayout::NCHW,
                             MPSGraphTensorNamedDataLayout::OIHW,
@@ -1847,74 +1914,106 @@ mod imp {
                         Ok(g.additionWithPrimaryTensor_secondaryTensor_name(&conv, &bias, None))
                     }
                 };
-                // Group mean (Float32 reduction) and variance (BF16 reduction).
-                let moments = |t: &MPSGraphTensor| unsafe {
-                    let flat = reshape(t, &[1, groups, co / groups * h * w]);
+                // Group normalization and SiLU of a kept BF16 `[1, c, h, w]`
+                // tensor, with the group mean (Float32 reduction) and variance
+                // (BF16 reduction) taken here. Makes the learned weight and
+                // bias placeholders.
+                let activate = |t: &MPSGraphTensor, [c, h, w]: [usize; 3]| {
+                    let flat = reshape(t, &[1, groups, c / groups * h * w]);
                     let reduce = shape_array(&[2]);
-                    (
-                        g.meanOfTensor_axes_name(&wide(&flat), &reduce, None),
-                        g.varianceOfTensor_axes_name(&flat, &reduce, None),
-                    )
+                    let (mean, variance) = unsafe {
+                        (
+                            g.meanOfTensor_axes_name(&wide(&flat), &reduce, None),
+                            g.varianceOfTensor_axes_name(&flat, &reduce, None),
+                        )
+                    };
+                    let mean = narrow(&mean);
+                    let shifted = narrow(&binary(b'+', &wide(&keep(&variance)), &scalar(1e-6)));
+                    let root = unsafe { g.squareRootWithTensor_name(&wide(&shifted), None) };
+                    let rstd = narrow(&binary(b'/', &scalar(1.), &root));
+                    let per_group = [1, groups, 1, 1, 1];
+                    let grouped = reshape(t, &[1, groups, c / groups, h, w]);
+                    let centred = step(b'-', &grouped, &reshape(&mean, &per_group));
+                    let scaled = step(b'*', &centred, &reshape(&rstd, &per_group));
+                    let scaled = reshape(&scaled, &[1, c, h, w]);
+                    let (weight, bias) = (feed(&[1, c, 1, 1]), feed(&[1, c, 1, 1]));
+                    let f = wide(&step(b'+', &step(b'*', &scaled, &weight), &bias));
+                    unsafe {
+                        let sigmoid = g.sigmoidWithTensor_name(&f, None);
+                        g.castTensor_toType_name(&binary(b'*', &f, &sigmoid), bf16, None)
+                    }
                 };
-
-                let normalized = step(
-                    b'+',
-                    &step(b'*', &step(b'*', &step(b'-', &xt, &mt), &rt), &wt),
-                    &bt,
-                );
-                let inner = convolve(&silu(&normalized), [co, ci, 3, 3], 1)?;
-                let inner = keep(&inner);
-                let (mean, variance) = moments(&inner);
-                let mean = narrow(&mean);
-                let shifted = narrow(&binary(b'+', &wide(&keep(&variance)), &scalar(1e-6)));
-                let root = unsafe { g.squareRootWithTensor_name(&wide(&shifted), None) };
-                let rstd = narrow(&binary(b'/', &scalar(1.), &root));
-                let grouped = [1, groups, co / groups, h, w];
-                let per_group = [1, groups, 1, 1, 1];
-                let centred = step(b'-', &reshape(&inner, &grouped), &reshape(&mean, &per_group));
-                let scaled = step(b'*', &centred, &reshape(&rstd, &per_group));
-                let scaled = reshape(&scaled, &[1, co, h, w]);
-                let normalized = step(b'+', &step(b'*', &scaled, &wt2), &bt2);
-                let y = convolve(&silu(&normalized), [co, co, 3, 3], 1)?;
-                let side = if shortcut {
-                    let projected = convolve(&xt, [co, ci, 1, 1], 0)?;
-                    keep(&projected)
-                } else {
-                    xt
-                };
-                let y = step(b'+', &side, &keep(&y));
-                let mut outputs = vec![y];
-                if statistics {
-                    let (mean, variance) = moments(&outputs[0]);
-                    outputs.extend([mean, variance]);
+                let [_, mut c, mut h, mut w] = xs;
+                let mut current = feed(&xs);
+                for step_ in chain.steps {
+                    match *step_ {
+                        TileStep::Conv { layer, prepare, stride, padding } => {
+                            let prepared = match prepare {
+                                Prepare::None => current.clone(),
+                                Prepare::PixelShuffle => unsafe {
+                                    (h, w) = (h * 2, w * 2);
+                                    g.depthToSpace2DTensor_widthAxis_heightAxis_depthAxis_blockSize_usePixelShuffleOrder_name(
+                                        &current, 3, 2, 1, 2, true, None,
+                                    )
+                                },
+                                Prepare::PadBottomRight => unsafe {
+                                    (h, w) = (h + 1, w + 1);
+                                    g.padTensor_withPaddingMode_leftPadding_rightPadding_constantValue_name(
+                                        &current,
+                                        MPSGraphPaddingMode::Constant,
+                                        &shape_array(&[0, 0, 0, 0]),
+                                        &shape_array(&[0, 0, 1, 1]),
+                                        0.0,
+                                        None,
+                                    )
+                                },
+                            };
+                            let [_, _, kh, kw] = layer.shape;
+                            current = keep(&*convolve(&prepared, layer.shape, stride, padding)?);
+                            (h, w) = ((h + 2 * padding - kh) / stride + 1, (w + 2 * padding - kw) / stride + 1);
+                            c = layer.shape[0];
+                        }
+                        TileStep::Block { first, shortcut, .. } => {
+                            let co = first.shape[0];
+                            let active = activate(&current, [c, h, w]);
+                            let inner = keep(&*convolve(&active, [co, c, 3, 3], 1, 1)?);
+                            let active = activate(&inner, [co, h, w]);
+                            let y = keep(&*convolve(&active, [co, co, 3, 3], 1, 1)?);
+                            let side = match shortcut {
+                                Some(_) => keep(&*convolve(&current, [co, c, 1, 1], 1, 0)?),
+                                None => current.clone(),
+                            };
+                            current = step(b'+', &side, &y);
+                            c = co;
+                        }
+                        TileStep::Out { layer, .. } => {
+                            let active = activate(&current, [c, h, w]);
+                            current = keep(&*convolve(&active, layer.shape, 1, 1)?);
+                            c = layer.shape[0];
+                        }
+                    }
                 }
-                drop(convolve);
-                drop(feed);
-                Ok((inputs, outputs))
+                Ok((inputs.into_inner(), vec![current]))
             })?;
             let mut feeds: Vec<&TensorData> = vec![&input.data];
-            feeds.extend(terms.iter().map(|t| &**t));
-            for layer in [Some(block.first), Some(block.second), block.shortcut].into_iter().flatten() {
-                feeds.extend([&*layer.weight, &*layer.bias]);
+            for item in &order {
+                match item {
+                    Ok(index) => feeds.push(&hosted[*index]),
+                    Err(layer) => feeds.extend([&*layer.weight, &*layer.bias]),
+                }
             }
             let mut results = {
                 let graph = lock(&entry);
-                graph.run(context, &feeds)?
+                // Core optimizations only: at the default level these graphs
+                // took about 7 s longer to compile for a 1080p frame's tile
+                // shapes, for the same values and the same run time.
+                graph.run_targets_with(context, &feeds, &[0], true)?
             };
-            let (mean, variance) = if statistics {
-                (
-                    read(&results[1], groups, Precision::F32)?,
-                    read(&results[2], groups, Precision::Bf16)?,
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            let output = DeviceBf16 {
-                shape: [1, co, h, w],
+            Ok(DeviceBf16 {
+                shape: output,
                 data: results.swap_remove(0),
                 _graph: Some(entry),
-            };
-            Ok((output, mean, variance))
+            })
         })
     }
 
@@ -2068,12 +2167,14 @@ mod tests {
             .collect()
     }
 
-    /// [`residual_block`] against two [`Conv2d::apply_stage`] runs with the
-    /// statistics turned into terms on the host, with and without a shortcut.
+    /// [`tile_chain`] against one [`Conv2d::apply_stage`] run per convolution
+    /// with the statistics turned into terms on the host: a pixel-shuffle
+    /// convolution, a residual block with and without a shortcut, then a
+    /// normalized end convolution.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "needs a Metal device"]
-    fn residual_block_equals_two_stages() {
+    fn tile_chain_equals_stages() {
         let round = |v: f32| crate::bf16::to_f32(crate::bf16::from_f32(v));
         let conv = |ci: usize, co: usize, k: usize, seed| {
             Conv2d::new(
@@ -2084,47 +2185,82 @@ mod tests {
             )
             .unwrap()
         };
-        for (ci, co, h, w) in [(64usize, 64usize, 24usize, 40usize), (64, 128, 26, 16)] {
-            let x = DeviceBf16::upload(&noise(ci * h * w, 1, 6.), [1, ci, h, w]).unwrap();
-            let rstd: Vec<f32> = noise(ci, 3, 1.).iter().map(|v| round(v.abs() + 0.5)).collect();
-            let (mean, weight, bias) = (noise(ci, 2, 0.5), noise(ci, 4, 2.), noise(ci, 5, 1.));
-            let (weight2, bias2) = (noise(co, 6, 2.), noise(co, 7, 1.));
-            let (first, second) = (conv(ci, co, 3, 8), conv(co, co, 3, 10));
-            let shortcut = (ci != co).then(|| conv(ci, co, 1, 12));
-            let norm = || ChannelNorm { mean: &mean, rstd: &rstd, weight: &weight, bias: &bias };
-            let stage = |norm, residual| Stage {
-                norm: Some(norm),
-                prepare: Prepare::None,
+        let terms = |statistics: &(Vec<f32>, Vec<f32>), c: usize| {
+            let per = c / 32;
+            let mean: Vec<f32> = (0..c).map(|ch| round(statistics.0[ch / per])).collect();
+            let rstd: Vec<f32> = (0..c)
+                .map(|ch| round(1. / round(statistics.1[ch / per] + 1e-6).sqrt()))
+                .collect();
+            (mean, rstd)
+        };
+        let (h, w) = (12usize, 20usize);
+        let x = DeviceBf16::upload(&noise(256 * h * w, 1, 6.), [1, 256, h, w]).unwrap();
+        let up = conv(64, 64, 3, 2);
+        let blocks = [(64usize, 64usize), (64, 128)].map(|(ci, co)| {
+            (
+                [noise(ci, 4, 2.), noise(ci, 5, 1.), noise(co, 6, 2.), noise(co, 7, 1.)],
+                [conv(ci, co, 3, 8), conv(co, co, 3, 10)],
+                (ci != co).then(|| conv(ci, co, 1, 12)),
+            )
+        });
+        let (end_terms, end) = ([noise(128, 14, 2.), noise(128, 15, 1.)], conv(128, 3, 3, 16));
+        fn stage<'a>(
+            norm: Option<ChannelNorm<'a>>,
+            prepare: Prepare,
+            residual: Option<Residual<'a>>,
+            statistics: bool,
+        ) -> Stage<'a> {
+            Stage {
+                norm,
+                prepare,
                 stride: 1,
                 padding: 1,
                 residual,
-                statistics_groups: Some(32),
-            };
-            let (inner, means, variances) = first.apply_stage(&x, &stage(norm(), None)).unwrap();
-            let per = co / 32;
-            let mean2: Vec<f32> = (0..co).map(|ch| round(means[ch / per])).collect();
-            let rstd2: Vec<f32> = (0..co)
-                .map(|ch| round(1. / round(variances[ch / per] + 1e-6).sqrt()))
-                .collect();
-            let norm2 = ChannelNorm { mean: &mean2, rstd: &rstd2, weight: &weight2, bias: &bias2 };
-            let residual = Residual { input: &x, shortcut: shortcut.as_ref() };
-            let staged = second.apply_stage(&inner, &stage(norm2, Some(residual))).unwrap();
-            let block = ResidualBlock {
-                norm: norm(),
-                first: &first,
-                weight: &weight2,
-                bias: &bias2,
-                second: &second,
-                shortcut: shortcut.as_ref(),
-                groups: 32,
-                statistics: true,
-            };
-            let fused = residual_block(&x, &block).unwrap();
-            let (a, b) = (fused.0.download().unwrap(), staged.0.download().unwrap());
-            let differing = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-            assert_eq!(differing, 0, "{ci} to {co} channels: of {} values", a.len());
-            assert_eq!((fused.1, fused.2), (staged.1, staged.2));
+                statistics_groups: statistics.then_some(32),
+            }
         }
+        // One run per convolution, statistics through the host.
+        let (mut y, mean, variance) =
+            up.apply_stage(&x, &stage(None, Prepare::PixelShuffle, None, true)).unwrap();
+        let mut statistics = (mean, variance);
+        for (t, [first, second], shortcut) in &blocks {
+            let (ci, co) = (first.shape[1], first.shape[0]);
+            let (mean, rstd) = terms(&statistics, ci);
+            let norm = ChannelNorm { mean: &mean, rstd: &rstd, weight: &t[0], bias: &t[1] };
+            let (inner, m, v) =
+                first.apply_stage(&y, &stage(Some(norm), Prepare::None, None, true)).unwrap();
+            let (mean, rstd) = terms(&(m, v), co);
+            let norm = ChannelNorm { mean: &mean, rstd: &rstd, weight: &t[2], bias: &t[3] };
+            let residual = Residual { input: &y, shortcut: shortcut.as_ref() };
+            let (out, m, v) = second
+                .apply_stage(&inner, &stage(Some(norm), Prepare::None, Some(residual), true))
+                .unwrap();
+            (y, statistics) = (out, (m, v));
+        }
+        let (mean, rstd) = terms(&statistics, 128);
+        let norm =
+            ChannelNorm { mean: &mean, rstd: &rstd, weight: &end_terms[0], bias: &end_terms[1] };
+        let staged = end.apply_stage(&y, &stage(Some(norm), Prepare::None, None, false)).unwrap().0;
+        // The same as one graph.
+        let mut steps =
+            vec![TileStep::Conv { layer: &up, prepare: Prepare::PixelShuffle, stride: 1, padding: 1 }];
+        for (t, [first, second], shortcut) in &blocks {
+            steps.push(TileStep::Block {
+                weight: &t[0],
+                bias: &t[1],
+                first,
+                weight2: &t[2],
+                bias2: &t[3],
+                second,
+                shortcut: shortcut.as_ref(),
+            });
+        }
+        steps.push(TileStep::Out { weight: &end_terms[0], bias: &end_terms[1], layer: &end });
+        let fused = tile_chain(&x, &TileChain { steps: &steps, groups: 32 }).unwrap();
+        assert_eq!(fused.shape(), staged.shape());
+        let (a, b) = (fused.download().unwrap(), staged.download().unwrap());
+        let differing = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differing, 0, "of {} values", a.len());
     }
 
     /// A stage graph must equal the staged operations it replaces: host
