@@ -180,6 +180,28 @@ fn shape_activation_and_transposed_convolution_builders() {
 }
 
 #[test]
+fn arithmetic_reduction_and_zero_padding_builders() {
+    use resident::build::*;
+    let x = [1., 4., 9., 16., 25., 36.];
+    let shape = [1usize, 2, 3];
+    let halved = graph("test/arithmetic", &[(&x, &shape)], 6, |g, t| {
+        // (sqrt(x) − 1) / 2
+        let root = square_root(g, t[0]);
+        Ok(divide(g, &subtract(g, &root, &scalar(g, 1.0)), &scalar(g, 2.0)))
+    });
+    assert_eq!(halved, [0., 0.5, 1., 1.5, 2., 2.5]);
+    let averaged = graph("test/mean", &[(&x, &shape)], 2, |g, t| Ok(mean(g, t[0], &[2])));
+    assert_eq!(averaged, [14. / 3., 77. / 3.]);
+    let flat = graph("test/tanh", &[(&[0.; 6], &shape)], 6, |g, t| Ok(tanh(g, t[0])));
+    assert_eq!(flat, [0.; 6]);
+    // One zero before each row and two after, nothing on the other axes.
+    let padded = graph("test/pad-zero", &[(&x, &shape)], 12, |g, t| {
+        Ok(pad_zero(g, t[0], &[0, 0, 1], &[0, 0, 2]))
+    });
+    assert_eq!(padded, [0., 1., 4., 9., 0., 0., 0., 16., 25., 36., 0., 0.]);
+}
+
+#[test]
 fn real_fourier_transform_is_unitary_and_inverts() {
     use resident::build::*;
     let x: Vec<f32> = (0..24).map(|v| ((v * 7 % 11) as f32) - 3.0).collect();

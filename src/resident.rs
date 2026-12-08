@@ -560,6 +560,57 @@ pub mod build {
         }
     }
 
+    /// `subtractionWithPrimaryTensor:secondaryTensor:`.
+    pub fn subtract(graph: &Graph, a: &Tensor, b: &Tensor) -> Retained<Tensor> {
+        // SAFETY: broadcast-compatible tensors of this graph.
+        unsafe { graph.subtractionWithPrimaryTensor_secondaryTensor_name(a, b, None) }
+    }
+
+    /// `divisionWithPrimaryTensor:secondaryTensor:`.
+    pub fn divide(graph: &Graph, a: &Tensor, b: &Tensor) -> Retained<Tensor> {
+        // SAFETY: broadcast-compatible tensors of this graph.
+        unsafe { graph.divisionWithPrimaryTensor_secondaryTensor_name(a, b, None) }
+    }
+
+    /// `squareRootWithTensor:`.
+    pub fn square_root(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.squareRootWithTensor_name(x, None) }
+    }
+
+    /// `tanhWithTensor:`.
+    pub fn tanh(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.tanhWithTensor_name(x, None) }
+    }
+
+    /// `meanOfTensor:axes:`; each reduced axis is kept with length one.
+    pub fn mean(graph: &Graph, x: &Tensor, axes: &[usize]) -> Retained<Tensor> {
+        // SAFETY: the axes exist on a tensor of this graph.
+        unsafe { graph.meanOfTensor_axes_name(x, &shape_array(axes), None) }
+    }
+
+    /// `padTensor:withPaddingMode:Constant` with zeros: `before` and `after`
+    /// have one entry per axis of `x`.
+    pub fn pad_zero(
+        graph: &Graph,
+        x: &Tensor,
+        before: &[usize],
+        after: &[usize],
+    ) -> Retained<Tensor> {
+        // SAFETY: one padding per axis of a tensor of this graph.
+        unsafe {
+            graph.padTensor_withPaddingMode_leftPadding_rightPadding_constantValue_name(
+                x,
+                MPSGraphPaddingMode::Constant,
+                &shape_array(before),
+                &shape_array(after),
+                0.0,
+                None,
+            )
+        }
+    }
+
     /// `concatTensors:dimension:`.
     pub fn concat(graph: &Graph, tensors: &[&Tensor], axis: usize) -> Retained<Tensor> {
         let array = NSArray::from_slice(tensors);
