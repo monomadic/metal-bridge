@@ -592,6 +592,10 @@ pub mod build {
 
     /// `padTensor:withPaddingMode:Constant` with zeros: `before` and `after`
     /// have one entry per axis of `x`.
+    ///
+    /// For tensors of at most four dimensions: on five, MPSGraph (macOS 26.5)
+    /// returns wrong values and the device may reject the command buffer.
+    /// Join a broadcast zero block with [`concat`] there.
     pub fn pad_zero(
         graph: &Graph,
         x: &Tensor,
