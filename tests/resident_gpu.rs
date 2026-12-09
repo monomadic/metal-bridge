@@ -202,6 +202,34 @@ fn arithmetic_reduction_and_zero_padding_builders() {
 }
 
 #[test]
+fn half_weights_feed_a_single_precision_graph() {
+    use resident::build::*;
+    // Values a half holds exactly come back unchanged through the cast.
+    let weight = [0.5f32, -1.25, 3.0, 1024.0];
+    let x = [2.0f32, 2.0, 2.0, 2.0];
+    let graph = metal_bridge::CachedGraph::build(|g| {
+        let a = placeholder(g, &[4]);
+        let w = placeholder_half(g, &[4]);
+        let product = multiply(g, &a, &cast(g, &w, false));
+        Ok((vec![a, w], vec![product]))
+    })
+    .unwrap();
+    let feeds = [
+        resident::feed(&x, &[4]).unwrap(),
+        resident::feed_half(&weight, &[4]).unwrap(),
+    ];
+    let feeds: Vec<_> = feeds.iter().map(|f| &**f).collect();
+    let result = resident::run_targets_core(&graph, &feeds, &[0]).unwrap();
+    let mut bytes = [0u8; 16];
+    metal_bridge::read_bytes(&result[0], metal_bridge::DataType::F32, &mut bytes).unwrap();
+    let values: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    assert_eq!(values, [1.0, -2.5, 6.0, 2048.0]);
+}
+
+#[test]
 fn real_fourier_transform_is_unitary_and_inverts() {
     use resident::build::*;
     let x: Vec<f32> = (0..24).map(|v| ((v * 7 % 11) as f32) - 3.0).collect();

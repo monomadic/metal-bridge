@@ -560,6 +560,19 @@ pub mod build {
         }
     }
 
+    /// `castTensor:toType:` to `Float16` (`half`) or `Float32`: for a graph
+    /// that keeps weights in half precision and computes in single, or the
+    /// reverse. Run graphs fed float16 data with [`super::run_targets_core`].
+    pub fn cast(graph: &Graph, x: &Tensor, half: bool) -> Retained<Tensor> {
+        let to = if half {
+            MPSDataType::Float16
+        } else {
+            MPSDataType::Float32
+        };
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.castTensor_toType_name(x, to, None) }
+    }
+
     /// `subtractionWithPrimaryTensor:secondaryTensor:`.
     pub fn subtract(graph: &Graph, a: &Tensor, b: &Tensor) -> Retained<Tensor> {
         // SAFETY: broadcast-compatible tensors of this graph.
