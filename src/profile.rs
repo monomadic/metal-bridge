@@ -23,7 +23,11 @@ pub struct Span(Option<(&'static str, Instant)>);
 
 /// Start a span; bind it to a name (`let _span = ...`) so it lasts the scope.
 pub fn span(name: &'static str) -> Span {
-    Span(ENABLED.load(Ordering::Relaxed).then(|| (name, Instant::now())))
+    Span(
+        ENABLED
+            .load(Ordering::Relaxed)
+            .then(|| (name, Instant::now())),
+    )
 }
 
 impl Drop for Span {

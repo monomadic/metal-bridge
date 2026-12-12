@@ -752,7 +752,12 @@ pub fn tile_chain(input: &DeviceBf16, chain: &TileChain<'_>) -> Result<DeviceBf1
     };
     for (at, step) in chain.steps.iter().enumerate() {
         match *step {
-            TileStep::Conv { layer, prepare, stride, padding } => {
+            TileStep::Conv {
+                layer,
+                prepare,
+                stride,
+                padding,
+            } => {
                 let [pc, ph, pw] = match prepare {
                     Prepare::None => [c, h, w],
                     Prepare::PixelShuffle if c.is_multiple_of(4) => [c / 4, h * 2, w * 2],
@@ -772,7 +777,15 @@ pub fn tile_chain(input: &DeviceBf16, chain: &TileChain<'_>) -> Result<DeviceBf1
                 let [oh, ow] = layer.output_extent(&geometry)?;
                 (c, h, w) = (layer.shape[0], oh, ow);
             }
-            TileStep::Block { weight, bias, first, weight2, bias2, second, shortcut } => {
+            TileStep::Block {
+                weight,
+                bias,
+                first,
+                weight2,
+                bias2,
+                second,
+                shortcut,
+            } => {
                 let co = first.shape[0];
                 let shortcut_fits = match shortcut {
                     Some(shortcut) => bf16(shortcut) && shortcut.shape == [co, c, 1, 1],
@@ -790,7 +803,11 @@ pub fn tile_chain(input: &DeviceBf16, chain: &TileChain<'_>) -> Result<DeviceBf1
                 }
                 c = co;
             }
-            TileStep::Out { weight, bias, layer } => {
+            TileStep::Out {
+                weight,
+                bias,
+                layer,
+            } => {
                 if !normalized(c, [weight, bias]) || !bf16(layer) || layer.shape[1..] != [c, 3, 3] {
                     return Err(invalid(at));
                 }
@@ -995,8 +1012,8 @@ mod imp {
     };
 
     use super::{
-        Bf16Linear, Conv2d, Conv2dInput, Convolution, DeviceBf16, Precision, Prepare,
-        Stage, TileChain, TileStep,
+        Bf16Linear, Conv2d, Conv2dInput, Convolution, DeviceBf16, Precision, Prepare, Stage,
+        TileChain, TileStep,
     };
     use crate::graph::{lock, CachedGraph};
     use crate::tensor::{f32_bytes, f32_bytes_mut, try_zeroed, u16_bytes, u16_bytes_mut};
@@ -1607,13 +1624,7 @@ mod imp {
     }
 
     pub(super) fn download(image: &DeviceBf16) -> Result<Vec<f32>> {
-        autoreleasepool(|_| {
-            read(
-                &image.data,
-                image.shape.iter().product(),
-                Precision::Bf16,
-            )
-        })
+        autoreleasepool(|_| read(&image.data, image.shape.iter().product(), Precision::Bf16))
     }
 
     pub(super) fn conv2d_stage(
@@ -1628,7 +1639,10 @@ mod imp {
         let per_channel = [1, xs[1], 1, 1];
         let ([sy, sx], [py, px]) = (geometry.stride, geometry.padding);
         let (prepare, groups) = (stage.prepare, stage.statistics_groups);
-        let residual = stage.residual.as_ref().map(|r| (r.input.shape, r.shortcut.map(|c| c.shape)));
+        let residual = stage
+            .residual
+            .as_ref()
+            .map(|r| (r.input.shape, r.shortcut.map(|c| c.shape)));
         let context = Context::shared()?;
         autoreleasepool(|_| {
             let terms = match &stage.norm {
@@ -1829,11 +1843,24 @@ mod imp {
             let mut key = format!("conv2d.tile:{xs:?}:{groups}");
             for step in chain.steps {
                 match *step {
-                    TileStep::Conv { layer, prepare, stride, padding } => {
+                    TileStep::Conv {
+                        layer,
+                        prepare,
+                        stride,
+                        padding,
+                    } => {
                         order.push(Err(layer));
                         key += &format!(":c{:?}{prepare:?}{stride}{padding}", layer.shape);
                     }
-                    TileStep::Block { weight, bias, first, weight2, bias2, second, shortcut } => {
+                    TileStep::Block {
+                        weight,
+                        bias,
+                        first,
+                        weight2,
+                        bias2,
+                        second,
+                        shortcut,
+                    } => {
                         term(weight, &mut order)?;
                         term(bias, &mut order)?;
                         order.push(Err(first));
@@ -1843,7 +1870,11 @@ mod imp {
                         order.extend(shortcut.map(Err));
                         key += &format!(":b{}{}", first.shape[0], shortcut.is_some());
                     }
-                    TileStep::Out { weight, bias, layer } => {
+                    TileStep::Out {
+                        weight,
+                        bias,
+                        layer,
+                    } => {
                         term(weight, &mut order)?;
                         term(bias, &mut order)?;
                         order.push(Err(layer));
@@ -2198,12 +2229,20 @@ mod tests {
         let up = conv(64, 64, 3, 2);
         let blocks = [(64usize, 64usize), (64, 128)].map(|(ci, co)| {
             (
-                [noise(ci, 4, 2.), noise(ci, 5, 1.), noise(co, 6, 2.), noise(co, 7, 1.)],
+                [
+                    noise(ci, 4, 2.),
+                    noise(ci, 5, 1.),
+                    noise(co, 6, 2.),
+                    noise(co, 7, 1.),
+                ],
                 [conv(ci, co, 3, 8), conv(co, co, 3, 10)],
                 (ci != co).then(|| conv(ci, co, 1, 12)),
             )
         });
-        let (end_terms, end) = ([noise(128, 14, 2.), noise(128, 15, 1.)], conv(128, 3, 3, 16));
+        let (end_terms, end) = (
+            [noise(128, 14, 2.), noise(128, 15, 1.)],
+            conv(128, 3, 3, 16),
+        );
         fn stage<'a>(
             norm: Option<ChannelNorm<'a>>,
             prepare: Prepare,
@@ -2220,30 +2259,59 @@ mod tests {
             }
         }
         // One run per convolution, statistics through the host.
-        let (mut y, mean, variance) =
-            up.apply_stage(&x, &stage(None, Prepare::PixelShuffle, None, true)).unwrap();
+        let (mut y, mean, variance) = up
+            .apply_stage(&x, &stage(None, Prepare::PixelShuffle, None, true))
+            .unwrap();
         let mut statistics = (mean, variance);
         for (t, [first, second], shortcut) in &blocks {
             let (ci, co) = (first.shape[1], first.shape[0]);
             let (mean, rstd) = terms(&statistics, ci);
-            let norm = ChannelNorm { mean: &mean, rstd: &rstd, weight: &t[0], bias: &t[1] };
-            let (inner, m, v) =
-                first.apply_stage(&y, &stage(Some(norm), Prepare::None, None, true)).unwrap();
+            let norm = ChannelNorm {
+                mean: &mean,
+                rstd: &rstd,
+                weight: &t[0],
+                bias: &t[1],
+            };
+            let (inner, m, v) = first
+                .apply_stage(&y, &stage(Some(norm), Prepare::None, None, true))
+                .unwrap();
             let (mean, rstd) = terms(&(m, v), co);
-            let norm = ChannelNorm { mean: &mean, rstd: &rstd, weight: &t[2], bias: &t[3] };
-            let residual = Residual { input: &y, shortcut: shortcut.as_ref() };
+            let norm = ChannelNorm {
+                mean: &mean,
+                rstd: &rstd,
+                weight: &t[2],
+                bias: &t[3],
+            };
+            let residual = Residual {
+                input: &y,
+                shortcut: shortcut.as_ref(),
+            };
             let (out, m, v) = second
-                .apply_stage(&inner, &stage(Some(norm), Prepare::None, Some(residual), true))
+                .apply_stage(
+                    &inner,
+                    &stage(Some(norm), Prepare::None, Some(residual), true),
+                )
                 .unwrap();
             (y, statistics) = (out, (m, v));
         }
         let (mean, rstd) = terms(&statistics, 128);
-        let norm =
-            ChannelNorm { mean: &mean, rstd: &rstd, weight: &end_terms[0], bias: &end_terms[1] };
-        let staged = end.apply_stage(&y, &stage(Some(norm), Prepare::None, None, false)).unwrap().0;
+        let norm = ChannelNorm {
+            mean: &mean,
+            rstd: &rstd,
+            weight: &end_terms[0],
+            bias: &end_terms[1],
+        };
+        let staged = end
+            .apply_stage(&y, &stage(Some(norm), Prepare::None, None, false))
+            .unwrap()
+            .0;
         // The same as one graph.
-        let mut steps =
-            vec![TileStep::Conv { layer: &up, prepare: Prepare::PixelShuffle, stride: 1, padding: 1 }];
+        let mut steps = vec![TileStep::Conv {
+            layer: &up,
+            prepare: Prepare::PixelShuffle,
+            stride: 1,
+            padding: 1,
+        }];
         for (t, [first, second], shortcut) in &blocks {
             steps.push(TileStep::Block {
                 weight: &t[0],
@@ -2255,11 +2323,26 @@ mod tests {
                 shortcut: shortcut.as_ref(),
             });
         }
-        steps.push(TileStep::Out { weight: &end_terms[0], bias: &end_terms[1], layer: &end });
-        let fused = tile_chain(&x, &TileChain { steps: &steps, groups: 32 }).unwrap();
+        steps.push(TileStep::Out {
+            weight: &end_terms[0],
+            bias: &end_terms[1],
+            layer: &end,
+        });
+        let fused = tile_chain(
+            &x,
+            &TileChain {
+                steps: &steps,
+                groups: 32,
+            },
+        )
+        .unwrap();
         assert_eq!(fused.shape(), staged.shape());
         let (a, b) = (fused.download().unwrap(), staged.download().unwrap());
-        let differing = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let differing = a
+            .iter()
+            .zip(&b)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
         assert_eq!(differing, 0, "of {} values", a.len());
     }
 
@@ -2292,7 +2375,10 @@ mod tests {
         let identity_terms = (vec![0f32; c], vec![1f32; c], vec![1f32; c], vec![0f32; c]);
         let learned_terms: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = (
             noise(c, 2, 0.5),
-            noise(c, 3, 1.).iter().map(|v| round(v.abs() + 0.5)).collect(),
+            noise(c, 3, 1.)
+                .iter()
+                .map(|v| round(v.abs() + 0.5))
+                .collect(),
             noise(c, 4, 2.),
             noise(c, 5, 1.),
         );
@@ -2315,7 +2401,10 @@ mod tests {
             let groups = [1, 32, staged.len() / 32];
             let statistics = mean_f32_variance_bf16(staged, &groups, &[2]).unwrap();
             if values.len() != staged.len() || differing != 0 || (fused.1, fused.2) != statistics {
-                failures.push(format!("{label}: {differing} of {} values differ", staged.len()));
+                failures.push(format!(
+                    "{label}: {differing} of {} values differ",
+                    staged.len()
+                ));
             }
         };
         let plain = |norm, prepare, stride, padding, residual| Stage {
@@ -2330,7 +2419,11 @@ mod tests {
             ("SiLU alone", &identity_terms, &identity_conv),
             ("normalization and SiLU", &learned_terms, &identity_conv),
             ("SiLU and convolution", &identity_terms, &learned_conv),
-            ("normalization, SiLU and convolution", &learned_terms, &learned_conv),
+            (
+                "normalization, SiLU and convolution",
+                &learned_terms,
+                &learned_conv,
+            ),
         ] {
             let (mean, rstd, weight, bias) = terms;
             let normalized: Vec<f32> = x

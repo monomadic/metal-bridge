@@ -34,7 +34,12 @@ pub fn from_f32(value: f32) -> u16 {
     let exp = ((bits >> 23) & 0xff) as i32;
     let mant = bits & 0x7f_ffff;
     if exp == 0xff {
-        return sign | if mant == 0 { 0x7c00 } else { 0x7e00 | (mant >> 13) as u16 };
+        return sign
+            | if mant == 0 {
+                0x7c00
+            } else {
+                0x7e00 | (mant >> 13) as u16
+            };
     }
     let e = exp - 127 + 15;
     if e >= 0x1f {
@@ -86,11 +91,19 @@ mod tests {
         assert_eq!(from_f32(f32::from_bits(0x3f80_1000)), 0x3c00);
         assert_eq!(from_f32(f32::from_bits(0x3f80_3000)), 0x3c02);
         assert_eq!(from_f32(f32::from_bits(0x3f80_1001)), 0x3c01);
-        assert_eq!(from_f32(65520.0), 0x7c00, "rounds past the largest half to infinity");
+        assert_eq!(
+            from_f32(65520.0),
+            0x7c00,
+            "rounds past the largest half to infinity"
+        );
         assert_eq!(from_f32(65519.0), 0x7bff);
         assert_eq!(from_f32(f32::MAX), 0x7c00);
         assert_eq!(from_f32(-0.0), 0x8000);
-        assert_eq!(from_f32(2f32.powi(-25)), 0, "exactly half the smallest subnormal ties to zero");
+        assert_eq!(
+            from_f32(2f32.powi(-25)),
+            0,
+            "exactly half the smallest subnormal ties to zero"
+        );
         assert_eq!(from_f32(2f32.powi(-25) * 1.5), 1);
         assert!(to_f32(from_f32(f32::NAN)).is_nan());
     }
@@ -108,7 +121,12 @@ mod tests {
                 let b = to_f32((bits + 1) | sign);
                 let mid = (a as f64 + b as f64) / 2.0;
                 let m = mid as f32;
-                values.extend([a, m, f32::from_bits(m.to_bits() + 1), f32::from_bits(m.to_bits().saturating_sub(1))]);
+                values.extend([
+                    a,
+                    m,
+                    f32::from_bits(m.to_bits() + 1),
+                    f32::from_bits(m.to_bits().saturating_sub(1)),
+                ]);
             }
         }
         for i in 0..200_000u32 {
@@ -124,7 +142,11 @@ mod tests {
                 let x = resident::build::placeholder(g, &shape);
                 // SAFETY: a cast of a tensor of this graph.
                 let y = unsafe {
-                    g.castTensor_toType_name(&x, objc2_metal_performance_shaders::MPSDataType::Float16, None)
+                    g.castTensor_toType_name(
+                        &x,
+                        objc2_metal_performance_shaders::MPSDataType::Float16,
+                        None,
+                    )
                 };
                 Ok((vec![x], vec![y]))
             })?;
@@ -132,7 +154,10 @@ mod tests {
             let r = resident::run_targets(&graph, &[&x], &[0])?;
             // SAFETY: `out` holds exactly the half tensor's contiguous bytes.
             unsafe {
-                assert_eq!(r[0].dataType(), objc2_metal_performance_shaders::MPSDataType::Float16);
+                assert_eq!(
+                    r[0].dataType(),
+                    objc2_metal_performance_shaders::MPSDataType::Float16
+                );
                 r[0].mpsndarray().readBytes_strideBytes(
                     std::ptr::NonNull::new_unchecked(out.as_mut_ptr().cast()),
                     std::ptr::null_mut(),
@@ -148,7 +173,11 @@ mod tests {
         for (&v, &o) in values.iter().zip(&out) {
             if from_f32(v) != o {
                 if wrong < 8 {
-                    eprintln!("{v:e} ({:#010x}): ours {:#06x}, graph {o:#06x}", v.to_bits(), from_f32(v));
+                    eprintln!(
+                        "{v:e} ({:#010x}): ours {:#06x}, graph {o:#06x}",
+                        v.to_bits(),
+                        from_f32(v)
+                    );
                 }
                 wrong += 1;
             }

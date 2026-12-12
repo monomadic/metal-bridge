@@ -37,10 +37,13 @@ fn report(what: &str, depth: usize, separate: (f64, f64), fused: (f64, f64)) {
     );
 }
 fn convolutions(c: usize, h: usize, w: usize, depth: usize) {
-    let x: Vec<f32> = (0..c * h * w).map(|i| (i % 251) as f32 / 251. - 0.5).collect();
+    let x: Vec<f32> = (0..c * h * w)
+        .map(|i| (i % 251) as f32 / 251. - 0.5)
+        .collect();
     // Small kernels keep the chained values finite.
-    let k: Vec<f32> =
-        (0..c * c * 9).map(|i| ((i * 2654435761) % 1009) as f32 / 1009. * 0.02 - 0.01).collect();
+    let k: Vec<f32> = (0..c * c * 9)
+        .map(|i| ((i * 2654435761) % 1009) as f32 / 1009. * 0.02 - 0.01)
+        .collect();
     let x = Data::upload(&x, &[1, c, h, w]).unwrap();
     let k = Data::upload(&k, &[c, c, 3, 3]).unwrap();
     let chained = |steps: usize, x: &Data| {
@@ -77,7 +80,12 @@ fn convolutions(c: usize, h: usize, w: usize, depth: usize) {
     };
     let separate = best(&|| (1..depth).fold(chained(1, &x), |y, _| chained(1, &y)));
     let fused = best(&|| chained(depth, &x));
-    report(&format!("conv {c} channels {h}x{w}"), depth, separate, fused);
+    report(
+        &format!("conv {c} channels {h}x{w}"),
+        depth,
+        separate,
+        fused,
+    );
 }
 fn means(rows: usize, columns: usize) {
     let mut differing = 0;
@@ -116,7 +124,11 @@ fn means(rows: usize, columns: usize) {
             two = run(false, false, &run(false, true, &x)).download().unwrap();
             apart = apart.min(start.elapsed().as_secs_f64());
         }
-        differing += one.iter().zip(&two).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        differing += one
+            .iter()
+            .zip(&two)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
     }
     println!(
         "mean {rows}x{columns}: {differing} of {} row means differ; one graph {:.2} ms, two graphs {:.2} ms",
@@ -136,7 +148,9 @@ fn main() {
     }
     let args: Vec<usize> = all.iter().map(|a| a.parse().unwrap()).collect();
     let (rows, columns, depth) = (args[0], args[1], args[2]);
-    let values: Vec<f32> = (0..rows * columns).map(|i| (i % 251) as f32 / 251.).collect();
+    let values: Vec<f32> = (0..rows * columns)
+        .map(|i| (i % 251) as f32 / 251.)
+        .collect();
     let x = Data::upload(&values, &[rows, columns]).unwrap();
     let chained = |adds: usize, x: &Data| {
         chain::run(

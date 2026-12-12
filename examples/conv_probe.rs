@@ -8,10 +8,15 @@ use metal_bridge::sys::objc2_metal_performance_shaders_graph::{
 use std::time::Instant;
 
 fn main() {
-    let args: Vec<usize> = std::env::args().skip(1).map(|a| a.parse().unwrap()).collect();
+    let args: Vec<usize> = std::env::args()
+        .skip(1)
+        .map(|a| a.parse().unwrap())
+        .collect();
     let (c, h, w) = (args[0], args[1], args[2]);
     let fill = |count: usize, scale: f32| -> Vec<f32> {
-        (0..count).map(|i| ((i * 2654435761) % 1009) as f32 / 1009. * scale - scale / 2.).collect()
+        (0..count)
+            .map(|i| ((i * 2654435761) % 1009) as f32 / 1009. * scale - scale / 2.)
+            .collect()
     };
     let x = Data::upload(&fill(c * h * w, 4.), &[1, c, h, w]).unwrap();
     let k = Data::upload(&fill(c * c * 9, 0.05), &[c, c, 3, 3]).unwrap();
@@ -67,8 +72,16 @@ fn main() {
         }
         let values = out.unwrap().remove(0).download().unwrap();
         let differ = reference.as_ref().map(|r| {
-            let n = r.iter().zip(&values).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-            let worst = r.iter().zip(&values).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let n = r
+                .iter()
+                .zip(&values)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let worst = r
+                .iter()
+                .zip(&values)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
             (n, worst)
         });
         times.sort_by(f64::total_cmp);

@@ -114,12 +114,13 @@ impl CachedGraph {
             // SAFETY: placeholders and targets belong to this graph and every
             // feed was created for the placeholder it is paired with.
             unsafe {
-                self.graph.runWithMTLCommandQueue_feeds_targetTensors_targetOperations(
-                    context.queue(),
-                    &feed_dictionary,
-                    &target_array,
-                    None,
-                )
+                self.graph
+                    .runWithMTLCommandQueue_feeds_targetTensors_targetOperations(
+                        context.queue(),
+                        &feed_dictionary,
+                        &target_array,
+                        None,
+                    )
             }
         };
         selected

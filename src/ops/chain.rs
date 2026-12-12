@@ -240,7 +240,9 @@ pub mod build {
     /// `concatTensors:dimension:`.
     pub fn concat(graph: &Graph, tensors: &[&Tensor], axis: usize) -> Retained<Tensor> {
         // SAFETY: tensors of this graph that agree on every other axis.
-        unsafe { graph.concatTensors_dimension_name(&NSArray::from_slice(tensors), axis as isize, None) }
+        unsafe {
+            graph.concatTensors_dimension_name(&NSArray::from_slice(tensors), axis as isize, None)
+        }
     }
 
     /// `stackTensors:axis:`: a new axis of length `tensors.len()` at `axis`.
@@ -252,7 +254,10 @@ pub mod build {
     /// `gatherWithUpdatesTensor:indicesTensor:axis:batchDimensions:0` with
     /// constant Int32 `indices`: entries of `x` along `axis`, in that order.
     pub fn gather(graph: &Graph, x: &Tensor, indices: &[u32], axis: usize) -> Retained<Tensor> {
-        let bytes: Vec<u8> = indices.iter().flat_map(|&i| (i as i32).to_ne_bytes()).collect();
+        let bytes: Vec<u8> = indices
+            .iter()
+            .flat_map(|&i| (i as i32).to_ne_bytes())
+            .collect();
         // SAFETY: the constant copies `bytes`; the caller keeps the indices
         // inside the axis.
         unsafe {
@@ -278,7 +283,8 @@ pub mod build {
         unsafe {
             let bits = graph.reinterpretCastTensor_toType_name(x, MPSDataType::UInt16, None);
             let mask = graph.constantWithScalar_dataType(f64::from(0x7fff), MPSDataType::UInt16);
-            let magnitude = graph.bitwiseANDWithPrimaryTensor_secondaryTensor_name(&bits, &mask, None);
+            let magnitude =
+                graph.bitwiseANDWithPrimaryTensor_secondaryTensor_name(&bits, &mask, None);
             let index = graph.castTensor_toType_name(&magnitude, MPSDataType::Int32, None);
             graph.gatherWithUpdatesTensor_indicesTensor_axis_batchDimensions_name(
                 table, &index, 0, 0, None,
@@ -291,8 +297,8 @@ pub mod build {
         // SAFETY: tensors of this graph; `x [m, k]`, `w [n, k]`, `b [n]`.
         unsafe {
             let transpose = graph.transposeTensor_dimension_withDimension_name(w, 0, 1, None);
-            let product =
-                graph.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(x, &transpose, None);
+            let product = graph
+                .matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(x, &transpose, None);
             graph.additionWithPrimaryTensor_secondaryTensor_name(&product, b, None)
         }
     }
@@ -354,7 +360,11 @@ mod tests {
             .collect()
     }
     fn differing(a: &[f32], b: &[f32]) -> usize {
-        a.iter().zip(b).filter(|(a, b)| a.to_bits() != b.to_bits()).count() + a.len().abs_diff(b.len())
+        a.iter()
+            .zip(b)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count()
+            + a.len().abs_diff(b.len())
     }
 
     fn run_one(
@@ -367,7 +377,10 @@ mod tests {
         let outputs = run(
             key,
             |g| {
-                let inputs: Vec<_> = shapes.iter().map(|shape| b::placeholder(g, shape)).collect();
+                let inputs: Vec<_> = shapes
+                    .iter()
+                    .map(|shape| b::placeholder(g, shape))
+                    .collect();
                 let output = build(g, &inputs);
                 Ok((inputs, vec![output]))
             },
@@ -429,7 +442,10 @@ mod tests {
                 let shifted =
                     b::narrow(g, &b::add(g, &b::wide(g, &inputs[1]), &b::scalar(g, 1e-5)));
                 let root = b::narrow(g, &b::square_root(g, &b::wide(g, &shifted)));
-                b::narrow(g, &b::divide(g, &b::wide(g, &inputs[0]), &b::wide(g, &root)))
+                b::narrow(
+                    g,
+                    &b::divide(g, &b::wide(g, &inputs[0]), &b::wide(g, &root)),
+                )
             });
             assert_eq!(differing(&normalized, &host), 0, "{rows}x{width}");
         }
@@ -442,7 +458,9 @@ mod tests {
         let x = noise(rows * width, 3, 40.);
         let y = noise(rows * width, 5, 0.3);
         // A table indexed by magnitude bits, covering every finite magnitude.
-        let table: Vec<f32> = (0..0x8000u32).map(|i| round((i as f32).sqrt() - 90.)).collect();
+        let table: Vec<f32> = (0..0x8000u32)
+            .map(|i| round((i as f32).sqrt() - 90.))
+            .collect();
         let (xd, yd, td) = (
             Data::upload(&x, &[rows, width]).unwrap(),
             Data::upload(&y, &[rows, width]).unwrap(),
@@ -451,8 +469,10 @@ mod tests {
         let looked = run_one("test.lookup", &[&xd, &td], |g, inputs| {
             b::keep(g, &b::lookup_magnitude(g, &inputs[1], &inputs[0]))
         });
-        let expected: Vec<f32> =
-            x.iter().map(|v| table[(v.to_bits() >> 16 & 0x7fff) as usize]).collect();
+        let expected: Vec<f32> = x
+            .iter()
+            .map(|v| table[(v.to_bits() >> 16 & 0x7fff) as usize])
+            .collect();
         assert_eq!(differing(&looked, &expected), 0);
         // round(round(x * y) + y) and a rotation, each product exact in Float32.
         let chained = run_one("test.chained", &[&xd, &yd], |g, inputs| {
@@ -460,8 +480,11 @@ mod tests {
             let product = b::narrow(g, &b::multiply(g, &x, &y));
             b::narrow(g, &b::add(g, &b::wide(g, &product), &y))
         });
-        let expected: Vec<f32> =
-            x.iter().zip(&y).map(|(x, y)| round(round(x * y) + y)).collect();
+        let expected: Vec<f32> = x
+            .iter()
+            .zip(&y)
+            .map(|(x, y)| round(round(x * y) + y))
+            .collect();
         assert_eq!(differing(&chained, &expected), 0);
         let order: Vec<u32> = (0..rows as u32).rev().collect();
         let gathered = run_one("test.gather", &[&xd], |g, inputs| {

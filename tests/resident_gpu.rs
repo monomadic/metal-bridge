@@ -110,7 +110,12 @@ fn graph(
     key: &str,
     feeds: &[(&[f32], &[usize])],
     count: usize,
-    body: impl Fn(&resident::build::Graph, &[&resident::build::Tensor]) -> metal_bridge::Result<metal_bridge::sys::objc2::rc::Retained<resident::build::Tensor>>,
+    body: impl Fn(
+        &resident::build::Graph,
+        &[&resident::build::Tensor],
+    ) -> metal_bridge::Result<
+        metal_bridge::sys::objc2::rc::Retained<resident::build::Tensor>,
+    >,
 ) -> Vec<f32> {
     let mut output = vec![0.; count];
     resident::run(
@@ -145,23 +150,39 @@ fn shape_activation_and_transposed_convolution_builders() {
     let padded = graph("test/pad", &[(&x, &shape)], 14, |g, t| {
         Ok(pad_reflect(g, t[0], &[0, 0, 0, 2]))
     });
-    assert_eq!(padded, [3., 2., 1., 2., 3., 2., 1., 6., 5., 4., 5., 6., 5., 4.]);
+    assert_eq!(
+        padded,
+        [3., 2., 1., 2., 3., 2., 1., 6., 5., 4., 5., 6., 5., 4.]
+    );
 
     let signed = [-2., 0., 3., -0.5, 1., -7.];
-    let rectified = graph("test/relu", &[(&signed, &shape)], 6, |g, t| Ok(relu(g, t[0])));
+    let rectified = graph("test/relu", &[(&signed, &shape)], 6, |g, t| {
+        Ok(relu(g, t[0]))
+    });
     assert_eq!(rectified, [0., 0., 3., 0., 1., 0.]);
-    let squashed = graph("test/sigmoid", &[(&[0.; 6], &shape)], 6, |g, t| Ok(sigmoid(g, t[0])));
+    let squashed = graph("test/sigmoid", &[(&[0.; 6], &shape)], 6, |g, t| {
+        Ok(sigmoid(g, t[0]))
+    });
     assert_eq!(squashed, [0.5; 6]);
 
     // Stack on a new axis, then take the second entry back out; and join the
     // last column to the first along the width.
-    let second = graph("test/stack", &[(&x, &shape), (&signed, &shape)], 6, |g, t| {
-        let both = stack(g, &[t[0], t[1]], 2);
-        Ok(reshape(g, &slice(g, &both, 2, 1, 1), &[1, 1, 2, 3]))
-    });
+    let second = graph(
+        "test/stack",
+        &[(&x, &shape), (&signed, &shape)],
+        6,
+        |g, t| {
+            let both = stack(g, &[t[0], t[1]], 2);
+            Ok(reshape(g, &slice(g, &both, 2, 1, 1), &[1, 1, 2, 3]))
+        },
+    );
     assert_eq!(second, signed);
     let joined = graph("test/concat", &[(&x, &shape)], 4, |g, t| {
-        Ok(concat(g, &[&slice(g, t[0], 3, 2, 1), &slice(g, t[0], 3, 0, 1)], 3))
+        Ok(concat(
+            g,
+            &[&slice(g, t[0], 3, 2, 1), &slice(g, t[0], 3, 0, 1)],
+            3,
+        ))
     });
     assert_eq!(joined, [3., 1., 6., 4.]);
 
@@ -169,7 +190,10 @@ fn shape_activation_and_transposed_convolution_builders() {
     // padding 1) with a kernel of ones.
     let doubled = graph(
         "test/transpose",
-        &[(&[1., 2., 3., 4.], &[1, 1, 2, 2]), (&[1.; 9], &[1, 1, 3, 3])],
+        &[
+            (&[1., 2., 3., 4.], &[1, 1, 2, 2]),
+            (&[1.; 9], &[1, 1, 3, 3]),
+        ],
         16,
         |g, t| convolution_transpose(g, t[0], t[1], [2, 2], [1, 1], &[1, 1, 4, 4]),
     );
@@ -187,12 +211,20 @@ fn arithmetic_reduction_and_zero_padding_builders() {
     let halved = graph("test/arithmetic", &[(&x, &shape)], 6, |g, t| {
         // (sqrt(x) − 1) / 2
         let root = square_root(g, t[0]);
-        Ok(divide(g, &subtract(g, &root, &scalar(g, 1.0)), &scalar(g, 2.0)))
+        Ok(divide(
+            g,
+            &subtract(g, &root, &scalar(g, 1.0)),
+            &scalar(g, 2.0),
+        ))
     });
     assert_eq!(halved, [0., 0.5, 1., 1.5, 2., 2.5]);
-    let averaged = graph("test/mean", &[(&x, &shape)], 2, |g, t| Ok(mean(g, t[0], &[2])));
+    let averaged = graph("test/mean", &[(&x, &shape)], 2, |g, t| {
+        Ok(mean(g, t[0], &[2]))
+    });
     assert_eq!(averaged, [14. / 3., 77. / 3.]);
-    let flat = graph("test/tanh", &[(&[0.; 6], &shape)], 6, |g, t| Ok(tanh(g, t[0])));
+    let flat = graph("test/tanh", &[(&[0.; 6], &shape)], 6, |g, t| {
+        Ok(tanh(g, t[0]))
+    });
     assert_eq!(flat, [0.; 6]);
     // One zero before each row and two after, nothing on the other axes.
     let padded = graph("test/pad-zero", &[(&x, &shape)], 12, |g, t| {
@@ -236,15 +268,25 @@ fn real_fourier_transform_is_unitary_and_inverts() {
     let shape = [1usize, 1, 4, 6];
     // The zero-frequency term is the sum over the unitary scale √24; the last
     // axis keeps 6 / 2 + 1 bins.
-    let real = graph("test/fft", &[(&x, &shape)], 16, |g, t| Ok(real_fft(g, t[0], &[2, 3])?.0));
+    let real = graph("test/fft", &[(&x, &shape)], 16, |g, t| {
+        Ok(real_fft(g, t[0], &[2, 3])?.0)
+    });
     let sum: f32 = x.iter().sum();
-    assert!((real[0] - sum / 24f32.sqrt()).abs() < 1e-5, "{} vs {}", real[0], sum);
+    assert!(
+        (real[0] - sum / 24f32.sqrt()).abs() < 1e-5,
+        "{} vs {}",
+        real[0],
+        sum
+    );
     let back = graph("test/ifft", &[(&x, &shape)], 24, |g, t| {
         let (real, imaginary) = real_fft(g, t[0], &[2, 3])?;
         inverse_real_fft(g, &real, &imaginary, &[2, 3], false)
     });
     for (restored, original) in back.iter().zip(&x) {
-        assert!((restored - original).abs() < 1e-5, "{restored} vs {original}");
+        assert!(
+            (restored - original).abs() < 1e-5,
+            "{restored} vs {original}"
+        );
     }
     // An odd last axis needs the odd flag to come back at its own length.
     let odd: Vec<f32> = x[..20].to_vec();
@@ -253,6 +295,9 @@ fn real_fourier_transform_is_unitary_and_inverts() {
         inverse_real_fft(g, &real, &imaginary, &[2, 3], true)
     });
     for (restored, original) in back.iter().zip(&odd) {
-        assert!((restored - original).abs() < 1e-5, "{restored} vs {original}");
+        assert!(
+            (restored - original).abs() < 1e-5,
+            "{restored} vs {original}"
+        );
     }
 }

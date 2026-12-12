@@ -236,7 +236,10 @@ pub fn feed(values: &[f32], shape: &[usize]) -> Result<objc2::rc::Retained<crate
 /// once and stays resident (apart from its float32 copy, which is uploaded
 /// only if [`feed`] asks for it); an unregistered one is narrowed per call.
 #[cfg(target_os = "macos")]
-pub fn feed_half(values: &[f32], shape: &[usize]) -> Result<objc2::rc::Retained<crate::TensorData>> {
+pub fn feed_half(
+    values: &[f32],
+    shape: &[usize],
+) -> Result<objc2::rc::Retained<crate::TensorData>> {
     imp::feed_half(crate::Context::shared()?, values, shape)
 }
 
@@ -305,9 +308,9 @@ pub fn run_compiled<'a>(
 pub mod build {
     use objc2::rc::Retained;
     use objc2::Message;
+    use objc2_foundation::NSArray;
     use objc2_metal_performance_shaders::MPSDataType;
     pub use objc2_metal_performance_shaders_graph::{MPSGraph as Graph, MPSGraphTensor as Tensor};
-    use objc2_foundation::NSArray;
     use objc2_metal_performance_shaders_graph::{
         MPSGraphConvolution2DOpDescriptor, MPSGraphConvolution3DOpDescriptor,
         MPSGraphFFTDescriptor, MPSGraphFFTScalingMode, MPSGraphPaddingMode, MPSGraphPaddingStyle,
@@ -688,13 +691,14 @@ pub mod build {
                 MPSGraphTensorNamedDataLayout::OIHW,
             )
             .ok_or_else(|| Error::Graph("transposed convolution descriptor".into()))?;
-            Ok(graph.convolutionTranspose2DWithSourceTensor_weightsTensor_outputShape_descriptor_name(
-                x,
-                w,
-                &shape_array(output),
-                &d,
-                None,
-            ))
+            Ok(graph
+                .convolutionTranspose2DWithSourceTensor_weightsTensor_outputShape_descriptor_name(
+                    x,
+                    w,
+                    &shape_array(output),
+                    &d,
+                    None,
+                ))
         }
     }
 
@@ -727,8 +731,12 @@ pub mod build {
         let d = fft_descriptor(false, false)?;
         // SAFETY: axes are within the tensor's last four dimensions.
         unsafe {
-            let spectrum =
-                graph.realToHermiteanFFTWithTensor_axes_descriptor_name(x, &shape_array(axes), &d, None);
+            let spectrum = graph.realToHermiteanFFTWithTensor_axes_descriptor_name(
+                x,
+                &shape_array(axes),
+                &d,
+                None,
+            );
             Ok((
                 graph.realPartOfTensor_name(&spectrum, None),
                 graph.imaginaryPartOfTensor_name(&spectrum, None),
@@ -952,7 +960,9 @@ mod imp {
         shape: &[usize],
     ) -> Result<Retained<TensorData>> {
         let registered = registry().registered.contains(&key(values));
-        let cached = registered.then(|| registry().half.get(&key(values)).cloned()).flatten();
+        let cached = registered
+            .then(|| registry().half.get(&key(values)).cloned())
+            .flatten();
         let buffer = match cached {
             Some(buffer) => buffer,
             None => {
