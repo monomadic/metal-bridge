@@ -392,3 +392,68 @@ fn real_fourier_transform_is_unitary_and_inverts() {
         );
     }
 }
+
+#[test]
+fn mismatched_feeds_are_rejected_before_the_run() {
+    use metal_bridge::Error;
+    let x = [1f32, 2., 3., 4.];
+    // A shape larger than its slice would read past the device buffer.
+    assert!(matches!(
+        resident::feed(&x, &[2, 3]),
+        Err(Error::InvalidShape(_))
+    ));
+    assert!(matches!(
+        resident::feed_half(&x, &[8]),
+        Err(Error::InvalidShape(_))
+    ));
+    let build = |g: &resident::build::Graph| {
+        let p = resident::build::placeholder(g, &[2, 2]);
+        let y = resident::build::add(g, &p, &p);
+        Ok((vec![p], vec![y]))
+    };
+    let mut output = [0f32; 4];
+    // Slice and shape disagree.
+    let short = resident::run(
+        "test/feed-check",
+        build,
+        |_| {
+            Ok(vec![resident::Feed {
+                values: &x[..3],
+                shape: &[2, 2],
+            }])
+        },
+        &mut output,
+    );
+    assert!(matches!(short, Err(Error::InvalidShape(_))));
+    // Feed agrees with its slice but not with the placeholder.
+    let six = [0f32; 6];
+    let wrong = resident::run(
+        "test/feed-check",
+        build,
+        |_| {
+            Ok(vec![resident::Feed {
+                values: &six,
+                shape: &[2, 3],
+            }])
+        },
+        &mut output,
+    );
+    assert!(matches!(wrong, Err(Error::InvalidShape(_))));
+    // Too few feeds.
+    let missing = resident::run("test/feed-check", build, |_| Ok(vec![]), &mut output);
+    assert!(matches!(missing, Err(Error::Graph(_))));
+    // The matching feed still runs.
+    resident::run(
+        "test/feed-check",
+        build,
+        |_| {
+            Ok(vec![resident::Feed {
+                values: &x,
+                shape: &[2, 2],
+            }])
+        },
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(output, [2., 4., 6., 8.]);
+}
