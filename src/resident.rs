@@ -576,6 +576,54 @@ pub mod build {
         unsafe { graph.castTensor_toType_name(x, to, None) }
     }
 
+    /// `matrixMultiplicationWithPrimaryTensor:secondaryTensor:` on the last
+    /// two axes, batch axes broadcast. For `x @ wᵀ + b` use [`linear`].
+    pub fn matmul(graph: &Graph, a: &Tensor, b: &Tensor) -> Retained<Tensor> {
+        // SAFETY: shapes are compatible for a matrix product.
+        unsafe { graph.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(a, b, None) }
+    }
+
+    /// `softMaxWithTensor:axis:`: MPSGraph's fused softmax. PyTorch-MPS
+    /// lowers `torch.softmax` to this same call, so staged attention that
+    /// adds a bias to the scores before normalising (T5's relative position
+    /// bias, a causal or padding mask) composes [`matmul`], [`add`] and this.
+    pub fn softmax(graph: &Graph, x: &Tensor, axis: usize) -> Retained<Tensor> {
+        // SAFETY: the axis exists on a tensor of this graph.
+        unsafe { graph.softMaxWithTensor_axis_name(x, axis as isize, None) }
+    }
+
+    /// `negativeWithTensor:`.
+    pub fn negative(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.negativeWithTensor_name(x, None) }
+    }
+
+    /// `exponentWithTensor:` (base e).
+    pub fn exp(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.exponentWithTensor_name(x, None) }
+    }
+
+    /// `sinWithTensor:`.
+    pub fn sin(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.sinWithTensor_name(x, None) }
+    }
+
+    /// `cosWithTensor:`.
+    pub fn cos(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.cosWithTensor_name(x, None) }
+    }
+
+    /// `squareWithTensor:`. PyTorch lowers `x * x` and `x.pow(2)` with a
+    /// literal exponent to this; a runtime exponent needs
+    /// [`crate::kernel::powr_abs`].
+    pub fn square(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.squareWithTensor_name(x, None) }
+    }
+
     /// `subtractionWithPrimaryTensor:secondaryTensor:`.
     pub fn subtract(graph: &Graph, a: &Tensor, b: &Tensor) -> Retained<Tensor> {
         // SAFETY: broadcast-compatible tensors of this graph.
