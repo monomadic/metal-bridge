@@ -46,6 +46,8 @@ pub mod profile;
 pub mod random;
 pub mod resident;
 
+mod lru;
+
 #[cfg(target_os = "macos")]
 mod device;
 #[cfg(target_os = "macos")]
