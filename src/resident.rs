@@ -576,6 +576,131 @@ pub mod build {
         unsafe { graph.castTensor_toType_name(x, to, None) }
     }
 
+    /// `matrixMultiplicationWithPrimaryTensor:secondaryTensor:` on the last
+    /// two axes, batch axes broadcast. For `x @ wᵀ + b` use [`linear`].
+    pub fn matmul(graph: &Graph, a: &Tensor, b: &Tensor) -> Retained<Tensor> {
+        // SAFETY: shapes are compatible for a matrix product.
+        unsafe { graph.matrixMultiplicationWithPrimaryTensor_secondaryTensor_name(a, b, None) }
+    }
+
+    /// `softMaxWithTensor:axis:`: MPSGraph's fused softmax. PyTorch-MPS
+    /// lowers `torch.softmax` to this same call, so staged attention that
+    /// adds a bias to the scores before normalising (T5's relative position
+    /// bias, a causal or padding mask) composes [`matmul`], [`add`] and this.
+    pub fn softmax(graph: &Graph, x: &Tensor, axis: usize) -> Retained<Tensor> {
+        // SAFETY: the axis exists on a tensor of this graph.
+        unsafe { graph.softMaxWithTensor_axis_name(x, axis as isize, None) }
+    }
+
+    /// `negativeWithTensor:`.
+    pub fn negative(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.negativeWithTensor_name(x, None) }
+    }
+
+    /// `exponentWithTensor:` (base e).
+    pub fn exp(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.exponentWithTensor_name(x, None) }
+    }
+
+    /// `sinWithTensor:`.
+    pub fn sin(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.sinWithTensor_name(x, None) }
+    }
+
+    /// `cosWithTensor:`.
+    pub fn cos(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.cosWithTensor_name(x, None) }
+    }
+
+    /// `squareWithTensor:`. PyTorch lowers `x * x` and `x.pow(2)` with a
+    /// literal exponent to this; a runtime exponent needs
+    /// [`crate::kernel::powr_abs`].
+    pub fn square(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.squareWithTensor_name(x, None) }
+    }
+
+    /// `reciprocalSquareRootWithTensor:`: what PyTorch-MPS emits for
+    /// `torch.rsqrt` (T5's layer norm). Not interchangeable with
+    /// `1 / sqrt(x)`, which [`group_norm`] uses because its reference did.
+    pub fn rsqrt(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
+        // SAFETY: a tensor of this graph.
+        unsafe { graph.reciprocalSquareRootWithTensor_name(x, None) }
+    }
+
+    /// `varianceOfTensor:axes:` (population variance, reduced axes kept
+    /// with length one), the partner of [`mean`].
+    pub fn variance(graph: &Graph, x: &Tensor, axes: &[usize]) -> Retained<Tensor> {
+        // SAFETY: the axes exist on a tensor of this graph.
+        unsafe { graph.varianceOfTensor_axes_name(x, &shape_array(axes), None) }
+    }
+
+    /// `normalizationWithTensor:meanTensor:varianceTensor:gammaTensor:
+    /// betaTensor:epsilon:`: `(x − mean) / sqrt(variance + ε) · γ + β` as one
+    /// MPSGraph op, which is how PyTorch-MPS lowers `F.layer_norm`. `gamma`
+    /// and `beta` may be `None`; pass [`mean`] and [`variance`] over the
+    /// normalised axes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn normalization(
+        graph: &Graph,
+        x: &Tensor,
+        mean: &Tensor,
+        variance: &Tensor,
+        gamma: Option<&Tensor>,
+        beta: Option<&Tensor>,
+        epsilon: f32,
+    ) -> Retained<Tensor> {
+        // SAFETY: tensors of this graph, broadcast-compatible with `x`.
+        unsafe {
+            graph.normalizationWithTensor_meanTensor_varianceTensor_gammaTensor_betaTensor_epsilon_name(
+                x, mean, variance, gamma, beta, epsilon, None,
+            )
+        }
+    }
+
+    /// Dense convolution with dilation, rank 1 or 2, groups 1, explicit
+    /// symmetric padding; `stride`, `pad` and `dilation` outermost first.
+    /// Rank 1 runs as `convolution2D` NCHW/OIHW with height 1, like
+    /// [`convolution`], which this generalises (`dilation` all 1 builds the
+    /// same descriptor).
+    pub fn convolution_dilated(
+        graph: &Graph,
+        x: &Tensor,
+        w: &Tensor,
+        stride: &[usize],
+        pad: &[usize],
+        dilation: &[usize],
+    ) -> Result<Retained<Tensor>> {
+        let rank = stride.len();
+        if !(1..=2).contains(&rank) || pad.len() != rank || dilation.len() != rank {
+            return Err(Error::InvalidShape(format!(
+                "dilated convolution stride {stride:?} padding {pad:?} dilation {dilation:?}"
+            )));
+        }
+        let (sy, py, dy) = if rank == 1 {
+            (1, 0, 1)
+        } else {
+            (stride[0], pad[0], dilation[0])
+        };
+        let (sx, px, dx) = (stride[rank - 1], pad[rank - 1], dilation[rank - 1]);
+        // SAFETY: descriptors take plain integers; the tensors belong to this
+        // graph and match the named layouts.
+        unsafe {
+            let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
+                sx, sy, dx, dy, 1, px, px, py, py,
+                MPSGraphPaddingStyle::Explicit,
+                MPSGraphTensorNamedDataLayout::NCHW,
+                MPSGraphTensorNamedDataLayout::OIHW,
+            )
+            .ok_or_else(|| Error::Graph("dilated convolution 2D descriptor".into()))?;
+            Ok(graph.convolution2DWithSourceTensor_weightsTensor_descriptor_name(x, w, &d, None))
+        }
+    }
+
     /// `subtractionWithPrimaryTensor:secondaryTensor:`.
     pub fn subtract(graph: &Graph, a: &Tensor, b: &Tensor) -> Retained<Tensor> {
         // SAFETY: broadcast-compatible tensors of this graph.
