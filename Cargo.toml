@@ -4,8 +4,14 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
-description = "MPSGraph operations that reproduce PyTorch-MPS graphs bit for bit"
+description = "Run neural networks on Apple GPUs from Rust with bit-for-bit parity to PyTorch-MPS: MPSGraph ops, Metal kernels and PyTorch's Philox RNG"
+repository = "https://github.com/monomadic/metal-bridge"
+readme = "README.md"
+keywords = ["metal", "mpsgraph", "apple-silicon", "pytorch", "inference"]
+categories = ["science", "hardware-support", "os::macos-apis"]
+# Not yet on crates.io; depend on it by git until the API is tidied for 0.2.
 publish = false
+exclude = [".github/", "doc/"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
