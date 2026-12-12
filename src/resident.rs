@@ -7,8 +7,7 @@
 //! [`register`] is uploaded once (`newBufferWithBytes:`) and the same buffer
 //! is fed on every later call; any other slice is copied into a new buffer
 //! (`newBufferWithLength:` then a memory copy) for each call. Graphs are
-//! cached by operation and shape in one cache of 2048 that empties itself
-//! when full. Each run writes into a new shared output buffer through
+//! cached by operation and shape in one least-recently-used cache of 2048. Each run writes into a new shared output buffer through
 //! `runWithMTLCommandQueue:feeds:targetOperations:resultsDictionary:` and the
 //! result is copied into the caller's slice. One process-wide lock covers
 //! graph lookup, building and running, so runs never overlap; feed copies
@@ -248,6 +247,11 @@ pub struct Feed<'a> {
 /// `feeds` is called with the graph's input placeholders (useful when the
 /// builder chose them, as a whole-model graph does) after the lookup and
 /// before the run; feed buffers are created outside the run lock.
+///
+/// Each feed is checked against its placeholder and fed as Float32, or
+/// narrowed with [`feed_half`] when the placeholder is Float16. The run uses
+/// MPSGraph's default optimisation level, which may place float16 work on the
+/// Neural Engine; for large float16 graphs prefer [`run_targets_core`].
 #[cfg(target_os = "macos")]
 pub fn run<'a>(
     key: &str,
@@ -307,8 +311,9 @@ pub fn run_targets_core(
 }
 
 /// Build (or look up) the graph cached under `key` and compile it into an
-/// `MPSGraphExecutable` for its placeholders' F32 shapes, targeting its first
-/// output, without running it.
+/// `MPSGraphExecutable` for its placeholders' shapes and data types (F32, or
+/// F16 from [`build::placeholder_half`]), targeting its first output, without
+/// running it.
 ///
 /// Compilation uses `compileWithDevice:feeds:targetTensors:targetOperations:
 /// compilationDescriptor:` then `specializeWithDevice:inputTypes:
@@ -316,7 +321,8 @@ pub fn run_targets_core(
 /// order), both with `waitForCompilationCompletion = YES`, so the work is done
 /// here and not deferred to the first run. It happens outside the run lock, so
 /// several shapes can compile while another graph runs. Executables are kept
-/// by key for the life of the process.
+/// by key, with the graph they were compiled from, in a least-recently-used
+/// cache of 2048.
 #[cfg(target_os = "macos")]
 pub fn prepare(
     key: &str,
@@ -939,6 +945,7 @@ pub mod build {
 mod imp {
     use std::collections::{HashMap, HashSet};
     use std::ptr::NonNull;
+    use std::sync::Arc;
     use std::sync::{LazyLock, Mutex, PoisonError};
 
     use objc2::rc::{autoreleasepool, Retained};
@@ -955,6 +962,7 @@ mod imp {
 
     use super::{build, Feed};
     use crate::graph::{lock, GraphIo};
+    use crate::lru::Lru;
     use crate::ops::Convolution;
     use crate::{shape_array, Context, Error, GraphCache, Result, TensorData};
 
@@ -979,7 +987,9 @@ mod imp {
             half: HashMap::new(),
         }))
     });
-    static GRAPHS: LazyLock<GraphCache> = LazyLock::new(|| GraphCache::new(2048));
+    /// Graphs (and compiled executables) kept at once.
+    const CAPACITY: usize = 2048;
+    static GRAPHS: LazyLock<GraphCache> = LazyLock::new(|| GraphCache::new(CAPACITY));
     /// Held for graph lookup, building and running, so runs never overlap.
     static RUN: Mutex<()> = Mutex::new(());
 
@@ -1156,50 +1166,100 @@ mod imp {
         })
     }
 
-    struct Executables(Mutex<HashMap<String, Retained<MPSGraphExecutable>>>);
+    type Entry = Arc<Mutex<crate::CachedGraph>>;
+    /// An executable with the graph it was compiled from. They are kept
+    /// together because the executable's feed tensors are that graph's
+    /// placeholders: pairing it with a rebuilt graph would match no feed.
+    type Compiled = (Entry, Retained<MPSGraphExecutable>);
+
+    struct Executables(Mutex<Lru<Compiled>>);
     // SAFETY: an MPSGraphExecutable is immutable once compiled; runs are
     // serialised by RUN and the map is behind a mutex.
     unsafe impl Send for Executables {}
     unsafe impl Sync for Executables {}
     static EXECUTABLES: LazyLock<Executables> =
-        LazyLock::new(|| Executables(Mutex::new(HashMap::new())));
+        LazyLock::new(|| Executables(Mutex::new(Lru::new(CAPACITY))));
 
-    fn executables() -> std::sync::MutexGuard<'static, HashMap<String, Retained<MPSGraphExecutable>>>
-    {
+    fn executables() -> std::sync::MutexGuard<'static, Lru<Compiled>> {
         EXECUTABLES.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    type Entry = std::sync::Arc<Mutex<crate::CachedGraph>>;
+    /// A placeholder's static shape and whether it is Float16 (otherwise
+    /// Float32, the only other type this module feeds).
+    fn placeholder_type(tensor: &MPSGraphTensor) -> Result<(Vec<usize>, bool)> {
+        // SAFETY: a plain getter on a graph tensor.
+        match unsafe { tensor.dataType() } {
+            MPSDataType::Float32 => Ok((build::shape(tensor), false)),
+            MPSDataType::Float16 => Ok((build::shape(tensor), true)),
+            other => Err(Error::Graph(format!(
+                "placeholder type {} is neither Float32 nor Float16",
+                other.0
+            ))),
+        }
+    }
+
+    /// Check `feeds` against the placeholders and make one tensor data per
+    /// feed, narrowed to Float16 where the placeholder is Float16.
+    fn feeds_for(
+        context: &Context,
+        placeholders: &[Retained<MPSGraphTensor>],
+        feeds: &[Feed<'_>],
+    ) -> Result<Vec<Retained<TensorData>>> {
+        let types = placeholders
+            .iter()
+            .map(|t| placeholder_type(t))
+            .collect::<Result<Vec<_>>>()?;
+        let shapes: Vec<Vec<usize>> = types.iter().map(|(shape, _)| shape.clone()).collect();
+        super::check_feeds(feeds, &shapes)?;
+        feeds
+            .iter()
+            .zip(&types)
+            .map(|(f, &(_, half))| {
+                if half {
+                    feed_half(context, f.values, f.shape)
+                } else {
+                    feed(context, f.values, f.shape)
+                }
+            })
+            .collect()
+    }
 
     pub(super) fn compiled(
         key: &str,
         build: impl FnOnce(&MPSGraph) -> Result<GraphIo>,
     ) -> Result<(Entry, Retained<MPSGraphExecutable>)> {
         let context = Context::shared()?;
+        if let Some(compiled) = executables().get(key) {
+            return Ok(compiled);
+        }
         autoreleasepool(|_| {
             let entry = {
                 let _run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
                 GRAPHS.get_or_build(key, build)?
             };
-            if let Some(exe) = executables().get(key) {
-                return Ok((entry, exe.clone()));
-            }
             let exe = {
                 let graph = lock(&entry);
                 let types: Vec<Retained<MPSGraphShapedType>> = graph
                     .inputs
                     .iter()
                     .map(|t| {
-                        // SAFETY: a shaped type for a placeholder's static shape.
-                        unsafe {
+                        let half = placeholder_type(t)?.1;
+                        let data_type = if half {
+                            MPSDataType::Float16
+                        } else {
+                            MPSDataType::Float32
+                        };
+                        // SAFETY: a shaped type for a placeholder's static
+                        // shape and data type.
+                        Ok(unsafe {
                             MPSGraphShapedType::initWithShape_dataType(
                                 MPSGraphShapedType::alloc(),
                                 t.shape().as_deref(),
-                                MPSDataType::Float32,
+                                data_type,
                             )
-                        }
+                        })
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
                 let keys: Vec<&MPSGraphTensor> = graph.inputs.iter().map(|t| &**t).collect();
                 let values: Vec<&MPSGraphShapedType> = types.iter().map(|t| &**t).collect();
                 let feeds = NSDictionary::from_slices(&keys, &values);
@@ -1246,9 +1306,7 @@ mod imp {
                     exe
                 }
             };
-            let mut map = executables();
-            let exe = map.entry(key.to_owned()).or_insert(exe).clone();
-            Ok((entry, exe))
+            Ok(executables().insert(key, (entry, exe)))
         })
     }
 
@@ -1271,13 +1329,7 @@ mod imp {
                     output.len()
                 )));
             }
-            let feeds = feeds(inputs.len())?;
-            let placeholders: Vec<Vec<usize>> = inputs.iter().map(|t| build::shape(t)).collect();
-            super::check_feeds(&feeds, &placeholders)?;
-            let data = feeds
-                .iter()
-                .map(|f| feed(context, f.values, f.shape))
-                .collect::<Result<Vec<_>>>()?;
+            let data = feeds_for(context, &inputs, &feeds(inputs.len())?)?;
             // SAFETY: a plain getter on a compiled executable.
             let order = unsafe { exe.feedTensors() }
                 .ok_or_else(|| Error::Graph("executable has no feed tensors".into()))?;
@@ -1355,17 +1407,8 @@ mod imp {
                 let _run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
                 GRAPHS.get_or_build(key, build)?
             };
-            let placeholders: Vec<Vec<usize>> = lock(&entry)
-                .inputs
-                .iter()
-                .map(|t| build::shape(t))
-                .collect();
-            let feeds = feeds(placeholders.len())?;
-            super::check_feeds(&feeds, &placeholders)?;
-            let feeds = feeds
-                .iter()
-                .map(|f| feed(context, f.values, f.shape))
-                .collect::<Result<Vec<_>>>()?;
+            let inputs = lock(&entry).inputs.clone();
+            let feeds = feeds_for(context, &inputs, &feeds(inputs.len())?)?;
             execute(context, &entry, &feeds, output)
         })
     }

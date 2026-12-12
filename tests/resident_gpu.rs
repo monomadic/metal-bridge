@@ -457,3 +457,36 @@ fn mismatched_feeds_are_rejected_before_the_run() {
     .unwrap();
     assert_eq!(output, [2., 4., 6., 8.]);
 }
+
+#[test]
+fn float16_placeholders_are_fed_and_compiled_as_float16() {
+    use resident::build::*;
+    let half = [1f32, 2., 0.5, -3.];
+    let single = [0.25f32, -1., 4., 8.];
+    let build = |g: &Graph| {
+        let h = placeholder_half(g, &[4]);
+        let s = placeholder(g, &[4]);
+        let y = add(g, &cast(g, &h, false), &s);
+        Ok((vec![h, s], vec![y]))
+    };
+    let feeds = |_| {
+        Ok(vec![
+            resident::Feed {
+                values: &half,
+                shape: &[4],
+            },
+            resident::Feed {
+                values: &single,
+                shape: &[4],
+            },
+        ])
+    };
+    let expected = [1.25f32, 1., 4.5, 5.];
+    let mut output = [0f32; 4];
+    resident::run("test/half-run", build, feeds, &mut output).unwrap();
+    assert_eq!(output, expected);
+    resident::prepare("test/half-compiled", build).unwrap();
+    let mut output = [0f32; 4];
+    resident::run_compiled("test/half-compiled", build, feeds, &mut output).unwrap();
+    assert_eq!(output, expected);
+}

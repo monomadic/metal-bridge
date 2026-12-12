@@ -17,6 +17,12 @@ but names may be tidied and new operations appear as ports need them.
   registered empty slice is no longer read through. No graph changes.
 - The probe examples build (and exit with a note) off macOS; Linux CI now
   builds every target, and macOS CI runs `cargo doc` with warnings denied.
+- Caches are least-recently-used instead of emptying when full: graphs
+  (`GraphCache`), compiled executables (2048, now kept with the graph they
+  were compiled from) and Metal pipelines (256, compiled outside the cache
+  lock). `sinusoidal_bf16` no longer grows the pipeline cache without bound.
+- `resident::run`, `prepare` and `run_compiled` handle Float16 placeholders
+  from `build::placeholder_half`, feeding them with `feed_half`.
 
 ## 0.1.0 (history inside topaz-rs, 2026-11-17 → 2026-12-09)
 

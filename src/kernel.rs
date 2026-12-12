@@ -257,7 +257,6 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::collections::HashMap;
     use std::ptr::NonNull;
     use std::sync::{LazyLock, Mutex, PoisonError};
 
@@ -270,24 +269,38 @@ mod imp {
         MTLLibrary, MTLResourceOptions, MTLSize,
     };
 
+    use crate::lru::Lru;
     use crate::tensor::{f32_bytes, f32_bytes_mut, try_zeroed};
     use crate::{Context, Error, Result};
 
     type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
-    struct Pipelines(Mutex<HashMap<String, Pipeline>>);
+    /// Compiled pipelines kept at once. Kernels that compile constants or
+    /// shapes into their source (`sinusoidal_bf16` per timestep,
+    /// `rope_interleaved` per shape) would otherwise grow the cache forever.
+    const PIPELINE_CAPACITY: usize = 256;
+
+    struct Pipelines(Mutex<Lru<Pipeline>>);
     // SAFETY: compute pipeline states are immutable and documented as safe to
     // share between threads; the map itself is behind a mutex.
     unsafe impl Send for Pipelines {}
     unsafe impl Sync for Pipelines {}
 
-    static PIPELINES: LazyLock<Pipelines> = LazyLock::new(|| Pipelines(Mutex::new(HashMap::new())));
+    static PIPELINES: LazyLock<Pipelines> =
+        LazyLock::new(|| Pipelines(Mutex::new(Lru::new(PIPELINE_CAPACITY))));
 
+    fn pipelines() -> std::sync::MutexGuard<'static, Lru<Pipeline>> {
+        PIPELINES.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The pipeline for `function` in `source`, compiled on first use. The
+    /// cache lock is not held while compiling, so a miss never stalls kernels
+    /// that are already cached; two threads missing on the same source both
+    /// compile it and keep the first result.
     fn pipeline(context: &Context, source: &str, function: &str) -> Result<Pipeline> {
-        let mut map = PIPELINES.0.lock().unwrap_or_else(PoisonError::into_inner);
         let key = format!("{function}\n{source}");
-        if let Some(found) = map.get(&key) {
-            return Ok(found.clone());
+        if let Some(found) = pipelines().get(&key) {
+            return Ok(found);
         }
         let options = MTLCompileOptions::new();
         #[allow(deprecated)]
@@ -303,8 +316,7 @@ mod imp {
             .device()
             .newComputePipelineStateWithFunction_error(&function)
             .map_err(|e| Error::Graph(format!("Metal pipeline: {e}")))?;
-        map.insert(key, state.clone());
-        Ok(state)
+        Ok(pipelines().insert(&key, state))
     }
 
     type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
