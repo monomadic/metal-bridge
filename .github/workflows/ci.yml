@@ -22,6 +22,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build --all-targets
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
       # GitHub's macOS runners expose a Metal device; the GPU tests run here.
       - run: cargo test
       - run: cargo run --example hello_gpu
@@ -35,8 +38,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --lib --tests -- -D warnings
-      - run: cargo test --lib --tests
+      # Every target, examples included, must build off macOS too.
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
       - run: cargo run --example hello_gpu
 
   msrv:

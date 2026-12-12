@@ -137,7 +137,7 @@ fn means(rows: usize, columns: usize) {
         apart * 1e3
     );
 }
-fn main() {
+pub fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
     if all.first().is_some_and(|a| a == "mean") {
         return means(all[1].parse().unwrap(), all[2].parse().unwrap());

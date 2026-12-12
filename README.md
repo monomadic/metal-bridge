@@ -13,7 +13,9 @@ byte for byte.
 - Graphs, kernels and feed paths are chosen to match what PyTorch's MPS backend emits.
 - PyTorch's Philox RNG is reimplemented, so seeds give the same noise tensors.
 - Builds on every platform; GPU calls return `Error::Unsupported` off macOS, so a
-  cross-platform project can depend on it unconditionally.
+  cross-platform project can depend on it unconditionally. Items that expose Apple
+  types (`Context`, `sys`, `ops::chain`, `resident::run`/`build`/`feed` and the
+  like) exist only on macOS, so code that names them needs `#[cfg(target_os = "macos")]`.
 
 It has carried several real diffusion models (a 32-block DiT, temporal VAEs, UNets,
 transformer encoders) from PyTorch to Rust with validator checksums that did not change.

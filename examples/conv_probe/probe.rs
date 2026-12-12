@@ -7,7 +7,7 @@ use metal_bridge::sys::objc2_metal_performance_shaders_graph::{
 };
 use std::time::Instant;
 
-fn main() {
+pub fn main() {
     let args: Vec<usize> = std::env::args()
         .skip(1)
         .map(|a| a.parse().unwrap())

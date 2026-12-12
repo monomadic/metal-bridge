@@ -4,7 +4,7 @@ use metal_bridge::ops::chain::{self, build as b, Data, Feed};
 use metal_bridge::sys::objc2_metal_performance_shaders::MPSDataType;
 use std::time::Instant;
 
-fn main() {
+pub fn main() {
     let args: Vec<usize> = std::env::args()
         .skip(1)
         .map(|a| a.parse().unwrap())

@@ -774,7 +774,7 @@ pub mod build {
     ///
     /// For tensors of at most four dimensions: on five, MPSGraph (macOS 26.5)
     /// returns wrong values and the device may reject the command buffer.
-    /// Join a broadcast zero block with [`concat`] there.
+    /// Join a broadcast zero block with [`concat()`] there.
     pub fn pad_zero(
         graph: &Graph,
         x: &Tensor,
