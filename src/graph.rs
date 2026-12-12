@@ -1,10 +1,10 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSDictionary};
 use objc2_metal_performance_shaders_graph::{MPSGraph, MPSGraphTensor, MPSGraphTensorData};
 
+use crate::lru::Lru;
 use crate::{Context, Error, Result};
 
 /// A built graph with its ordered input placeholders and output tensors.
@@ -139,19 +139,17 @@ type Entry = Arc<Mutex<CachedGraph>>;
 /// Compiled graphs keyed by an operation and shape string.
 ///
 /// Building an MPSGraph is costly; running a cached one is not. The cache
-/// holds at most `capacity` graphs and empties itself when full, which keeps
-/// memory bounded without per-entry bookkeeping.
+/// holds at most `capacity` graphs and, when full, evicts the one used least
+/// recently. An evicted graph stays alive while any caller still holds it.
 pub struct GraphCache {
-    capacity: usize,
-    entries: Mutex<HashMap<String, Entry>>,
+    entries: Mutex<Lru<Entry>>,
 }
 
 impl GraphCache {
     /// A cache for use in a `static LazyLock`.
     pub fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
-            entries: Mutex::new(HashMap::new()),
+            entries: Mutex::new(Lru::new(capacity)),
         }
     }
 
@@ -165,21 +163,19 @@ impl GraphCache {
     ) -> Result<Entry> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get(key) {
-            return Ok(Arc::clone(entry));
+            return Ok(entry);
         }
         // SAFETY: MPSGraph's designated initializer takes no arguments.
         let graph = unsafe { MPSGraph::new() };
         let (inputs, outputs) = build(&graph)?;
-        if entries.len() >= self.capacity {
-            entries.clear();
-        }
-        let entry = Arc::new(Mutex::new(CachedGraph {
-            graph,
-            inputs,
-            outputs,
-        }));
-        entries.insert(key.to_owned(), Arc::clone(&entry));
-        Ok(entry)
+        Ok(entries.insert(
+            key,
+            Arc::new(Mutex::new(CachedGraph {
+                graph,
+                inputs,
+                outputs,
+            })),
+        ))
     }
 }
 

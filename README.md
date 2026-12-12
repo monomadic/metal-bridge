@@ -90,7 +90,7 @@ afterwards. The flip side is that once a stage matches, it stays matched.
 | Item | What it is |
 |---|---|
 | `Context::shared()` | System Metal device and one command queue, created once per process. |
-| `GraphCache`, `CachedGraph` | Graphs keyed by an op-and-shape string, built on first use and run with `runWithMTLCommandQueue:feeds:targetTensors:targetOperations:`. A per-graph mutex serialises each run. The cache empties itself at capacity. |
+| `GraphCache`, `CachedGraph` | Graphs keyed by an op-and-shape string, built on first use and run with `runWithMTLCommandQueue:feeds:targetTensors:targetOperations:`. A per-graph mutex serialises each run. At capacity the least recently used graph is evicted. |
 | `CachedGraph::{build, run_targets}` | An uncached graph for ops whose reference built one per call; a run that targets a subset of outputs (MPSGraph compiles one executable per target set). |
 | `tensor_data_from_bytes`, `read_bytes` | Host bytes ↔ `MPSGraphTensorData` through an `MPSNDArray` (`writeBytes`/`readBytes`, contiguous). |
 | `tensor_data_from_buffer`, `tensor_data_from_nsdata` | The other two feed paths: a shared `MTLBuffer` filled in place, and a copied `NSData`. Feed paths are part of the graph for parity purposes. |
