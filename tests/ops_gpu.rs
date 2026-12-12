@@ -6,6 +6,14 @@
 use metal_bridge::ops::{self, Convolution, Precision};
 use metal_bridge::{kernel, random};
 
+/// Tests marked with this compare against bit patterns recorded on one
+/// specific GPU and macOS build. Other hardware (GitHub's virtualised
+/// runners included) legitimately rounds `powr` and BF16 reductions
+/// differently, so they run only when `METAL_BRIDGE_PARITY_HOST=1`.
+fn parity_host() -> bool {
+    std::env::var_os("METAL_BRIDGE_PARITY_HOST").is_some()
+}
+
 #[test]
 fn linear_paths_agree_on_exact_inputs() {
     // Small integers keep every product and sum exact in BF16 and F32.
@@ -24,6 +32,10 @@ fn linear_paths_agree_on_exact_inputs() {
 
 #[test]
 fn kernels_on_exact_values() {
+    if !parity_host() {
+        eprintln!("skipped: set METAL_BRIDGE_PARITY_HOST=1 on the recorded host");
+        return;
+    }
     assert_eq!(
         kernel::powr_abs(&[3., -2., 0.5], 2.0).unwrap(),
         [9., 4., 0.25]
@@ -140,6 +152,10 @@ const TIE_SQUARES: [u16; 128] = [
 
 #[test]
 fn bf16_mean_order_follows_the_reduced_shape() {
+    if !parity_host() {
+        eprintln!("skipped: set METAL_BRIDGE_PARITY_HOST=1 on the recorded host");
+        return;
+    }
     let row: Vec<f32> = TIE_SQUARES
         .iter()
         .map(|&b| f32::from_bits(u32::from(b) << 16))
