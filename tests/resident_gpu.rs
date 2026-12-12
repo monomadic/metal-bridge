@@ -301,6 +301,56 @@ fn matmul_softmax_and_elementwise_builders() {
 }
 
 #[test]
+fn norm_and_dilated_convolution_builders() {
+    use resident::build::*;
+    let x = [1., 2., 3., 4.];
+    // rsqrt of exact squares.
+    let r = graph(
+        "test/rsqrt",
+        &[(&[4., 16., 64., 0.25], &[4usize])],
+        4,
+        |g, t| Ok(rsqrt(g, t[0])),
+    );
+    assert_eq!(r, [0.5, 0.25, 0.125, 2.0]);
+    // Layer norm of one row through mean, variance and normalization:
+    // mean 2.5, variance 1.25 → (x − 2.5) / sqrt(1.25).
+    let ln = graph("test/layer-norm", &[(&x, &[1usize, 4])], 4, |g, t| {
+        let m = mean(g, t[0], &[1]);
+        let v = variance(g, t[0], &[1]);
+        Ok(normalization(g, t[0], &m, &v, None, None, 0.0))
+    });
+    let want: Vec<f32> = x.iter().map(|v| (v - 2.5) / 1.25f32.sqrt()).collect();
+    for (a, b) in ln.iter().zip(&want) {
+        assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+    }
+    // 1-D convolution, kernel [1, 0, 1], dilation 2, pad 2: y[i] = x[i-2] + x[i+2]
+    // on x = 1..=6 with zero padding → [3, 4, 6, 8, 3, 4].
+    let seq = [1., 2., 3., 4., 5., 6.];
+    let k = [1., 0., 1.];
+    let y = graph(
+        "test/conv-dilated",
+        &[(&seq, &[1usize, 1, 1, 6]), (&k, &[1usize, 1, 1, 3])],
+        6,
+        |g, t| convolution_dilated(g, t[0], t[1], &[1], &[2], &[2]),
+    );
+    assert_eq!(y, [3., 4., 6., 8., 3., 4.]);
+    // dilation 1 agrees with `convolution`.
+    let a = graph(
+        "test/conv-d1",
+        &[(&seq, &[1usize, 1, 1, 6]), (&k, &[1usize, 1, 1, 3])],
+        6,
+        |g, t| convolution_dilated(g, t[0], t[1], &[1], &[1], &[1]),
+    );
+    let b = graph(
+        "test/conv-plain",
+        &[(&seq, &[1usize, 1, 1, 6]), (&k, &[1usize, 1, 1, 3])],
+        6,
+        |g, t| convolution(g, t[0], t[1], &[1], &[1]),
+    );
+    assert_eq!(a, b);
+}
+
+#[test]
 fn real_fourier_transform_is_unitary_and_inverts() {
     use resident::build::*;
     let x: Vec<f32> = (0..24).map(|v| ((v * 7 % 11) as f32) - 3.0).collect();
