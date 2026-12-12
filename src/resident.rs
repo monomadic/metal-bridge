@@ -624,12 +624,12 @@ pub mod build {
         unsafe { graph.squareWithTensor_name(x, None) }
     }
 
-    /// `reverseSquareRootWithTensor:`: what PyTorch-MPS emits for
+    /// `reciprocalSquareRootWithTensor:`: what PyTorch-MPS emits for
     /// `torch.rsqrt` (T5's layer norm). Not interchangeable with
     /// `1 / sqrt(x)`, which [`group_norm`] uses because its reference did.
     pub fn rsqrt(graph: &Graph, x: &Tensor) -> Retained<Tensor> {
         // SAFETY: a tensor of this graph.
-        unsafe { graph.reverseSquareRootWithTensor_name(x, None) }
+        unsafe { graph.reciprocalSquareRootWithTensor_name(x, None) }
     }
 
     /// `varianceOfTensor:axes:` (population variance, reduced axes kept
