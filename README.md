@@ -140,7 +140,10 @@ Things that have each cost a day at least once:
 
 `cargo test` runs shape validation, the Philox known-answer vector and BF16/F16
 rounding on every platform, and GPU determinism, caching, thread-agreement and
-builder tests on macOS.
+builder tests on macOS. Two tests compare against bit patterns recorded on one
+specific GPU and OS build (`powr` rounding, BF16 reduction order) and run only
+with `METAL_BRIDGE_PARITY_HOST=1`, because other hardware rounds differently and
+that is not a bug in either — it is the reason this crate records OS builds.
 
 `cargo run --example normal_reference -- <dir> <seed> <d0,d1,..> <draws>` compares
 `random::normal_bf16` against captured PyTorch draws stored as `<dir>/noise-<i>.f32`.
