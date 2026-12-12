@@ -52,8 +52,10 @@ fn main() {
         let mut bytes = [0u8; 16];
         metal_bridge::read_bytes(&out[0], metal_bridge::DataType::F32, &mut bytes).expect("read");
         let y2: Vec<f32> = bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         println!("graph    -> {y2:?}");
         assert_eq!(
