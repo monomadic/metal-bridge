@@ -255,8 +255,10 @@ fn half_weights_feed_a_single_precision_graph() {
     let mut bytes = [0u8; 16];
     metal_bridge::read_bytes(&result[0], metal_bridge::DataType::F32, &mut bytes).unwrap();
     let values: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     assert_eq!(values, [1.0, -2.5, 6.0, 2048.0]);
 }
