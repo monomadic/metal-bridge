@@ -27,6 +27,16 @@
 //!
 //! On platforms other than macOS the crate builds, the pure helpers work and
 //! every GPU operation returns [`Error::Unsupported`].
+//!
+//! Some items exist only on macOS because they expose Apple types: [`Context`],
+//! [`GraphCache`], [`CachedGraph`], the [`TensorData`] helpers, `sys`,
+//! `ops::chain`, and `resident`'s graph-assembly API (`run`, `run_targets`,
+//! `feed`, `build` and friends). Code that names them needs
+//! `#[cfg(target_os = "macos")]`; the host-slice operations do not.
+
+// The links above name macOS-only items, which rustdoc cannot resolve when
+// documenting for another target. CI documents on macOS with warnings denied.
+#![cfg_attr(not(target_os = "macos"), allow(rustdoc::broken_intra_doc_links))]
 
 pub mod bf16;
 pub mod f16;

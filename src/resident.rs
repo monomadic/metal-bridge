@@ -61,6 +61,44 @@ fn product(dims: &[usize]) -> Result<usize> {
         .ok_or_else(|| Error::InvalidShape(format!("{dims:?} overflows")))
 }
 
+/// Reject a feed whose slice does not hold exactly `shape`'s element count.
+/// The device buffer is sized from the slice, so a larger shape would let the
+/// graph read past its end.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn check_feed(values: &[f32], shape: &[usize]) -> Result<()> {
+    let count = product(shape)?;
+    if values.len() != count {
+        return Err(Error::InvalidShape(format!(
+            "feed of {} values for shape {shape:?} ({count} elements)",
+            values.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Reject feeds that do not pair one-to-one with `placeholders` or whose
+/// shapes hold a different element count from their placeholder's.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn check_feeds(feeds: &[Feed<'_>], placeholders: &[Vec<usize>]) -> Result<()> {
+    if feeds.len() != placeholders.len() {
+        return Err(Error::Graph(format!(
+            "{} feeds for {} placeholders",
+            feeds.len(),
+            placeholders.len()
+        )));
+    }
+    for (index, (feed, placeholder)) in feeds.iter().zip(placeholders).enumerate() {
+        let (fed, expected) = (product(feed.shape)?, product(placeholder)?);
+        if fed != expected {
+            return Err(Error::InvalidShape(format!(
+                "feed {index} has shape {:?}, placeholder is {placeholder:?}",
+                feed.shape
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `y = x @ wᵀ + b` with `x [rows, inner]`, `w [outputs, inner]`,
 /// `b [outputs]` into `output [rows, outputs]`.
 ///
@@ -736,7 +774,7 @@ pub mod build {
     ///
     /// For tensors of at most four dimensions: on five, MPSGraph (macOS 26.5)
     /// returns wrong values and the device may reject the command buffer.
-    /// Join a broadcast zero block with [`concat`] there.
+    /// Join a broadcast zero block with [`concat()`] there.
     pub fn pad_zero(
         graph: &Graph,
         x: &Tensor,
@@ -1013,16 +1051,24 @@ mod imp {
         values: &[f32],
         shape: &[usize],
     ) -> Result<Retained<TensorData>> {
+        super::check_feed(values, shape)?;
         let length = values.len().max(1) * 4;
         let resident = {
             let mut r = registry();
             if r.registered.contains(&key(values)) {
                 Some(match r.resident.get(&key(values)) {
                     Some(buffer) => buffer.clone(),
+                    // An empty slice may dangle, so it gets a zeroed buffer
+                    // of the minimum length instead of a read through it.
+                    None if values.is_empty() => {
+                        let buffer = new_buffer(context, length)?;
+                        r.resident.insert(key(values), buffer.clone());
+                        buffer
+                    }
                     None => {
-                        // SAFETY: the registered slice covers values.len() * 4
-                        // readable bytes (at least 4 are read for an empty one,
-                        // as the replaced bridge did); Metal copies them now.
+                        // SAFETY: the registered slice is non-empty and covers
+                        // values.len() * 4 == length readable bytes; Metal
+                        // copies them now.
                         let buffer = unsafe {
                             context.device().newBufferWithBytes_length_options(
                                 NonNull::new_unchecked(values.as_ptr().cast_mut().cast()),
@@ -1084,6 +1130,7 @@ mod imp {
         values: &[f32],
         shape: &[usize],
     ) -> Result<Retained<TensorData>> {
+        super::check_feed(values, shape)?;
         let registered = registry().registered.contains(&key(values));
         let cached = registered
             .then(|| registry().half.get(&key(values)).cloned())
@@ -1224,13 +1271,13 @@ mod imp {
                     output.len()
                 )));
             }
-            let data = feeds(inputs.len())?
+            let feeds = feeds(inputs.len())?;
+            let placeholders: Vec<Vec<usize>> = inputs.iter().map(|t| build::shape(t)).collect();
+            super::check_feeds(&feeds, &placeholders)?;
+            let data = feeds
                 .iter()
                 .map(|f| feed(context, f.values, f.shape))
                 .collect::<Result<Vec<_>>>()?;
-            if data.len() != inputs.len() {
-                return Err(Error::Graph("feed count".into()));
-            }
             // SAFETY: a plain getter on a compiled executable.
             let order = unsafe { exe.feedTensors() }
                 .ok_or_else(|| Error::Graph("executable has no feed tensors".into()))?;
@@ -1308,8 +1355,14 @@ mod imp {
                 let _run = RUN.lock().unwrap_or_else(PoisonError::into_inner);
                 GRAPHS.get_or_build(key, build)?
             };
-            let inputs = lock(&entry).inputs.len();
-            let feeds = feeds(inputs)?
+            let placeholders: Vec<Vec<usize>> = lock(&entry)
+                .inputs
+                .iter()
+                .map(|t| build::shape(t))
+                .collect();
+            let feeds = feeds(placeholders.len())?;
+            super::check_feeds(&feeds, &placeholders)?;
+            let feeds = feeds
                 .iter()
                 .map(|f| feed(context, f.values, f.shape))
                 .collect::<Result<Vec<_>>>()?;
@@ -1515,5 +1568,30 @@ mod imp {
             },
             output,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feeds_must_match_their_slices_and_placeholders() {
+        let x = [0f32; 6];
+        assert!(check_feed(&x, &[2, 3]).is_ok());
+        assert!(check_feed(&x, &[2, 4]).is_err());
+        assert!(check_feed(&x[..5], &[2, 3]).is_err());
+        assert!(check_feed(&[], &[0]).is_ok());
+        assert!(check_feed(&x, &[usize::MAX, 2]).is_err());
+
+        let feed = Feed {
+            values: &x,
+            shape: &[3, 2],
+        };
+        // Only element counts are compared; layout is left to MPSGraph.
+        assert!(check_feeds(&[feed], &[vec![2, 3]]).is_ok());
+        assert!(check_feeds(&[feed], &[vec![2, 4]]).is_err());
+        assert!(check_feeds(&[feed], &[]).is_err());
+        assert!(check_feeds(&[feed, feed], &[vec![6]]).is_err());
     }
 }

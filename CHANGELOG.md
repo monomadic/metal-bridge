@@ -11,6 +11,12 @@ but names may be tidied and new operations appear as ports need them.
 - Added `examples/hello_gpu.rs`, a public README, `doc/provenance.md`,
   `CONTRIBUTING.md`, a `LICENSE` file for the Apache-2.0 licence the manifest
   already declared, and CI for macOS and Linux.
+- `resident::feed`, `feed_half`, `run` and `run_compiled` reject a slice whose
+  length differs from its shape, and feeds that do not match the graph's
+  placeholders, instead of letting the graph read past the device buffer. A
+  registered empty slice is no longer read through. No graph changes.
+- The probe examples build (and exit with a note) off macOS; Linux CI now
+  builds every target, and macOS CI runs `cargo doc` with warnings denied.
 
 ## 0.1.0 (history inside topaz-rs, 2026-11-17 → 2026-12-09)
 
