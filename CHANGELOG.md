@@ -23,6 +23,10 @@ but names may be tidied and new operations appear as ports need them.
   lock). `sinusoidal_bf16` no longer grows the pipeline cache without bound.
 - `resident::run`, `prepare` and `run_compiled` handle Float16 placeholders
   from `build::placeholder_half`, feeding them with `feed_half`.
+- Added `Executable` (a multi-target graph encoded into a caller's
+  `MPSCommandBuffer` over caller-owned buffers) and `compute` (cached
+  pipelines from caller source with a chosen math mode, and dispatch into a
+  caller's encoder). Additive; no existing graph or kernel changes.
 
 ## 0.1.0 (history inside topaz-rs, 2026-11-17 → 2026-12-09)
 

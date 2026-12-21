@@ -8,6 +8,10 @@
 //! * [`Context`]: the process-wide Metal device and command queue.
 //! * [`GraphCache`] / [`CachedGraph`]: compiled graphs keyed by operation and
 //!   shape, with serialised execution.
+//! * [`Executable`]: a graph compiled for several targets that encodes into a
+//!   caller's command buffer over buffers the caller owns.
+//! * `compute`: cached compute pipelines from source with a chosen math mode,
+//!   and a dispatch that encodes into a caller's encoder (1-D or 2-D grids).
 //! * [`TensorData`] helpers: host bytes in and out of `MPSGraphTensorData`.
 //! * [`bf16`]: F32 ↔ BF16 bit conversions with the rounding PyTorch uses.
 //! * [`random`]: PyTorch's MPS Philox generator contract (normal draws and
@@ -29,7 +33,8 @@
 //! every GPU operation returns [`Error::Unsupported`].
 //!
 //! Some items exist only on macOS because they expose Apple types: [`Context`],
-//! [`GraphCache`], [`CachedGraph`], the [`TensorData`] helpers, `sys`,
+//! [`GraphCache`], [`CachedGraph`], [`Executable`], `compute`, the
+//! [`TensorData`] helpers, `sys`,
 //! `ops::chain`, and `resident`'s graph-assembly API (`run`, `run_targets`,
 //! `feed`, `build` and friends). Code that names them needs
 //! `#[cfg(target_os = "macos")]`; the host-slice operations do not.
@@ -49,7 +54,11 @@ pub mod resident;
 mod lru;
 
 #[cfg(target_os = "macos")]
+pub mod compute;
+#[cfg(target_os = "macos")]
 mod device;
+#[cfg(target_os = "macos")]
+mod executable;
 #[cfg(target_os = "macos")]
 mod graph;
 #[cfg(target_os = "macos")]
@@ -57,6 +66,8 @@ mod tensor;
 
 #[cfg(target_os = "macos")]
 pub use device::Context;
+#[cfg(target_os = "macos")]
+pub use executable::{Binding, Executable};
 #[cfg(target_os = "macos")]
 pub use graph::{CachedGraph, GraphCache, GraphIo};
 #[cfg(target_os = "macos")]

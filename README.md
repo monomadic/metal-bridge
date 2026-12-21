@@ -92,6 +92,8 @@ afterwards. The flip side is that once a stage matches, it stays matched.
 | `Context::shared()` | System Metal device and one command queue, created once per process. |
 | `GraphCache`, `CachedGraph` | Graphs keyed by an op-and-shape string, built on first use and run with `runWithMTLCommandQueue:feeds:targetTensors:targetOperations:`. A per-graph mutex serialises each run. At capacity the least recently used graph is evicted. |
 | `CachedGraph::{build, run_targets}` | An uncached graph for ops whose reference built one per call; a run that targets a subset of outputs (MPSGraph compiles one executable per target set). |
+| `Executable`, `Binding` | A graph compiled for several targets (`compileWithDevice:feeds:targetTensors:…`) that encodes into a caller's `MPSCommandBuffer` over buffers the caller owns (`initWithMTLBuffer:shape:dataType:`, `encodeToCommandBuffer:inputsArray:resultsArray:…`). Feeds in the caller's order; nothing is committed. |
+| `compute::{Kernels, dispatch, MathMode, Grid}`, `compute::{buffer, upload, write, read}` | Pipelines from caller source compiled with default options, fast math off, or `MTLMathModeSafe` + precise functions, cached per process; `dispatch` binds buffers and `setBytes` and encodes a 1-D or 2-D grid into the caller's encoder. Shared buffers filled and read with bounds checks. |
 | `tensor_data_from_bytes`, `read_bytes` | Host bytes ↔ `MPSGraphTensorData` through an `MPSNDArray` (`writeBytes`/`readBytes`, contiguous). |
 | `tensor_data_from_buffer`, `tensor_data_from_nsdata` | The other two feed paths: a shared `MTLBuffer` filled in place, and a copied `NSData`. Feed paths are part of the graph for parity purposes. |
 | `DataType` | F32, BF16 (host `u16` bits), I32. |
