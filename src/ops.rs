@@ -500,6 +500,7 @@ pub struct Conv2dInput {
 /// `convolution2D` (NCHW/OIHW, explicit padding), `addition` of the bias.
 /// Every operand is a buffer feed; the output stays in the layer's precision.
 pub struct Conv2d {
+    factors: Option<Box<(Conv2d, Conv2d, usize)>>,
     shape: [usize; 4],
     precision: Precision,
     #[cfg(target_os = "macos")]
@@ -514,6 +515,28 @@ unsafe impl Send for Conv2d {}
 unsafe impl Sync for Conv2d {}
 
 impl Conv2d {
+    /// Use a grouped convolution and pointwise mix in tile graphs only.
+    /// Standalone convolutions retain the original dense weights.
+    pub fn set_tile_factorization(
+        &mut self,
+        grouped: Self,
+        mix: Self,
+        groups: usize,
+    ) -> Result<()> {
+        let [out, input, kh, kw] = self.shape;
+        if groups == 0
+            || !input.is_multiple_of(groups)
+            || !out.is_multiple_of(groups)
+            || grouped.shape != [out, input / groups, kh, kw]
+            || mix.shape != [out, out, 1, 1]
+            || grouped.precision != self.precision
+            || mix.precision != self.precision
+        {
+            return Err(Error::InvalidShape("tile factors".into()));
+        }
+        self.factors = Some(Box::new((grouped, mix, groups)));
+        Ok(())
+    }
     /// Upload (narrowing for BF16) the weight `[out, in, kh, kw]` and bias.
     pub fn new(
         weight: &[f32],
@@ -530,6 +553,7 @@ impl Conv2d {
                 Ok(Self {
                     shape,
                     precision,
+                    factors: None,
                     weight: imp::buffer_feed(context, weight, &shape, precision)?,
                     bias: imp::buffer_feed(context, bias, &[1, shape[0], 1, 1], precision)?,
                 })
@@ -741,6 +765,14 @@ pub struct TileChain<'a> {
 /// the BF16 group variance plus 1e-6 held to BF16, the quotient narrowed to
 /// BF16.
 pub fn tile_chain(input: &DeviceBf16, chain: &TileChain<'_>) -> Result<DeviceBf16> {
+    tile_chain_with_groups(input, chain, None)
+}
+/// Optionally use a different group count up to and including a channel limit.
+pub fn tile_chain_with_groups(
+    input: &DeviceBf16,
+    chain: &TileChain<'_>,
+    narrow: Option<(usize, usize)>,
+) -> Result<DeviceBf16> {
     let [batch, mut c, mut h, mut w] = input.shape;
     let invalid = |at: usize| Error::InvalidShape(format!("tile step {at} on {:?}", input.shape));
     if batch != 1 || chain.groups == 0 || chain.steps.is_empty() {
@@ -748,7 +780,10 @@ pub fn tile_chain(input: &DeviceBf16, chain: &TileChain<'_>) -> Result<DeviceBf1
     }
     let bf16 = |layer: &Conv2d| layer.precision == Precision::Bf16;
     let normalized = |c: usize, terms: [&[f32]; 2]| {
-        c.is_multiple_of(chain.groups) && terms.iter().all(|t| t.len() == c)
+        let groups = narrow
+            .filter(|&(limit, _)| c <= limit)
+            .map_or(chain.groups, |(_, g)| g);
+        groups != 0 && c.is_multiple_of(groups) && terms.iter().all(|t| t.len() == c)
     };
     for (at, step) in chain.steps.iter().enumerate() {
         match *step {
@@ -818,7 +853,7 @@ pub fn tile_chain(input: &DeviceBf16, chain: &TileChain<'_>) -> Result<DeviceBf1
     }
     #[cfg(target_os = "macos")]
     {
-        imp::tile_chain(input, chain, [1, c, h, w])
+        imp::tile_chain(input, chain, [1, c, h, w], narrow)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1826,6 +1861,7 @@ mod imp {
         input: &DeviceBf16,
         chain: &TileChain<'_>,
         output: [usize; 4],
+        group_override: Option<(usize, usize)>,
     ) -> Result<DeviceBf16> {
         let xs = input.shape;
         let groups = chain.groups;
@@ -1840,7 +1876,7 @@ mod imp {
                 order.push(Ok(hosted.len() - 1));
                 Ok(())
             };
-            let mut key = format!("conv2d.tile:{xs:?}:{groups}");
+            let mut key = format!("conv2d.tile:{xs:?}:{groups}:{group_override:?}");
             for step in chain.steps {
                 match *step {
                     TileStep::Conv {
@@ -1881,6 +1917,9 @@ mod imp {
                         key += &format!(":o{:?}", layer.shape);
                     }
                 }
+            }
+            for layer in order.iter().filter_map(|item| item.as_ref().err()) {
+                key += &format!(":g{}", layer.factors.as_ref().map_or(0, |f| f.2));
             }
             let entry = GRAPHS.get_or_build(&key, |g| {
                 let bf16 = DataType::BF16.mps();
@@ -1925,15 +1964,16 @@ mod imp {
                     inputs.borrow_mut().push(t.clone());
                     t
                 };
-                let convolve = |x: &MPSGraphTensor,
+                let kernel_op = |x: &MPSGraphTensor,
                                 shape: [usize; 4],
                                 stride: usize,
-                                padding: usize|
+                                padding: usize,
+                                count: usize|
                  -> Result<Retained<MPSGraphTensor>> {
                     let (kernel, bias) = (feed(&shape), feed(&[1, shape[0], 1, 1]));
                     unsafe {
                         let d = MPSGraphConvolution2DOpDescriptor::descriptorWithStrideInX_strideInY_dilationRateInX_dilationRateInY_groups_paddingLeft_paddingRight_paddingTop_paddingBottom_paddingStyle_dataLayout_weightsLayout(
-                            stride, stride, 1, 1, 1, padding, padding, padding, padding,
+                            stride, stride, 1, 1, count, padding, padding, padding, padding,
                             MPSGraphPaddingStyle::Explicit,
                             MPSGraphTensorNamedDataLayout::NCHW,
                             MPSGraphTensorNamedDataLayout::OIHW,
@@ -1945,11 +1985,26 @@ mod imp {
                         Ok(g.additionWithPrimaryTensor_secondaryTensor_name(&conv, &bias, None))
                     }
                 };
-                // Group normalization and SiLU of a kept BF16 `[1, c, h, w]`
+                let mut layers = order.iter().filter_map(|item| item.as_ref().err().copied());
+                let mut convolve = |x: &MPSGraphTensor, shape: [usize; 4], stride: usize,
+                                    padding: usize| -> Result<Retained<MPSGraphTensor>> {
+                    let layer = layers.next().ok_or_else(|| Error::InvalidShape("tile feed".into()))?;
+                    if layer.shape != shape {
+                        return Err(Error::InvalidShape("tile layer order".into()));
+                    }
+                    if let Some(parts) = layer.factors.as_ref() {
+                        let y = kernel_op(x, parts.0.shape, stride, padding, parts.2)?;
+                        kernel_op(&y, parts.1.shape, 1, 0, 1)
+                    } else {
+                        kernel_op(x, shape, stride, padding, 1)
+                    }
+                };
+                // Group normalization and SiLU of a kept BF16 [1, c, h, w]
                 // tensor, with the group mean (Float32 reduction) and variance
                 // (BF16 reduction) taken here. Makes the learned weight and
                 // bias placeholders.
                 let activate = |t: &MPSGraphTensor, [c, h, w]: [usize; 3]| {
+                    let groups = group_override.filter(|&(limit, _)| c <= limit).map_or(groups, |(_, g)| g);
                     let flat = reshape(t, &[1, groups, c / groups * h * w]);
                     let reduce = shape_array(&[2]);
                     let (mean, variance) = unsafe {
@@ -2030,7 +2085,18 @@ mod imp {
             for item in &order {
                 match item {
                     Ok(index) => feeds.push(&hosted[*index]),
-                    Err(layer) => feeds.extend([&*layer.weight, &*layer.bias]),
+                    Err(layer) => {
+                        if let Some(parts) = layer.factors.as_ref() {
+                            feeds.extend([
+                                &*parts.0.weight,
+                                &*parts.0.bias,
+                                &*parts.1.weight,
+                                &*parts.1.bias,
+                            ])
+                        } else {
+                            feeds.extend([&*layer.weight, &*layer.bias])
+                        }
+                    }
                 }
             }
             let mut results = {
@@ -2196,6 +2262,44 @@ mod tests {
                 crate::bf16::to_f32(crate::bf16::from_f32(unit * scale))
             })
             .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs a Metal device"]
+    fn tile_factors_do_not_alias_dense_graphs() {
+        let x = DeviceBf16::upload(&[1., 2., 3., 4.], [1, 2, 1, 2]).unwrap();
+        let conv =
+            |w: &[f32]| Conv2d::new(w, &[0.; 2], [2, w.len() / 2, 1, 1], Precision::Bf16).unwrap();
+        let run = |layer: &Conv2d| {
+            let steps = [TileStep::Conv {
+                layer,
+                prepare: Prepare::None,
+                stride: 1,
+                padding: 0,
+            }];
+            tile_chain(
+                &x,
+                &TileChain {
+                    steps: &steps,
+                    groups: 1,
+                },
+            )
+            .unwrap()
+            .download()
+            .unwrap()
+        };
+        let dense = conv(&[1., 0., 0., 1.]);
+        let mut split = conv(&[1., 0., 0., 1.]);
+        assert!(split
+            .set_tile_factorization(conv(&[1., 1.]), conv(&[1., 1.]), 0)
+            .is_err());
+        split
+            .set_tile_factorization(conv(&[2., 3.]), conv(&[0., 1., 1., 0.]), 2)
+            .unwrap();
+        assert_eq!(run(&dense), [1., 2., 3., 4.]);
+        assert_eq!(run(&split), [9., 12., 2., 4.]);
+        assert_eq!(run(&dense), [1., 2., 3., 4.]);
     }
 
     /// [`tile_chain`] against one [`Conv2d::apply_stage`] run per convolution
