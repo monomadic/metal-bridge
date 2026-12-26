@@ -501,6 +501,8 @@ pub struct Conv2dInput {
 /// Every operand is a buffer feed; the output stays in the layer's precision.
 pub struct Conv2d {
     factors: Option<Box<(Conv2d, Conv2d, usize)>>,
+    /// Temporal stride of a causal layer over frames in tile graphs.
+    frames: Option<usize>,
     shape: [usize; 4],
     precision: Precision,
     #[cfg(target_os = "macos")]
@@ -537,6 +539,68 @@ impl Conv2d {
         self.factors = Some(Box::new((grouped, mix, groups)));
         Ok(())
     }
+    /// Make this layer causal over frames in [`tile_stream`] graphs. Its
+    /// input channels are then three frames' channels, oldest first
+    /// (`[out, 3 * in, kh, kw]`; with `groups`, three frames' channels per
+    /// group): output frame `j` reads input frames `stride * j - 2 ..=
+    /// stride * j`, counted from the first frame of the stream, which stands
+    /// in for the two before it. `stride` is 1 or 2. On a factorized layer,
+    /// set this on the grouped part before [`Conv2d::set_tile_factorization`]
+    /// and build the layer with [`Conv2d::factorized`].
+    pub fn set_tile_frames(&mut self, stride: usize) -> Result<()> {
+        if !matches!(stride, 1 | 2) || !self.shape[1].is_multiple_of(3) || self.factors.is_some() {
+            return Err(Error::InvalidShape("tile frames".into()));
+        }
+        self.frames = Some(stride);
+        Ok(())
+    }
+    /// A layer that exists only as a grouped convolution and a pointwise
+    /// mix, for tile graphs; it has no dense weight and cannot run alone.
+    /// `grouped` is `[out, in / groups, kh, kw]`, or three times that many
+    /// input channels after [`Conv2d::set_tile_frames`].
+    pub fn factorized(grouped: Self, mix: Self, groups: usize) -> Result<Self> {
+        let [out, per_group, kh, kw] = grouped.shape;
+        let taps = if grouped.frames.is_some() { 3 } else { 1 };
+        if groups == 0
+            || !out.is_multiple_of(groups)
+            || !per_group.is_multiple_of(taps)
+            || mix.shape != [out, out, 1, 1]
+            || mix.precision != grouped.precision
+            || mix.frames.is_some()
+            || grouped.factors.is_some()
+            || mix.factors.is_some()
+        {
+            return Err(Error::InvalidShape("tile factors".into()));
+        }
+        Ok(Self {
+            shape: [out, per_group / taps * groups, kh, kw],
+            precision: grouped.precision,
+            frames: None,
+            #[cfg(target_os = "macos")]
+            weight: grouped.weight.clone(),
+            #[cfg(target_os = "macos")]
+            bias: mix.bias.clone(),
+            factors: Some(Box::new((grouped, mix, groups))),
+        })
+    }
+    /// The layer that convolves the image: the grouped part of a factorized
+    /// layer, else the layer itself.
+    fn core(&self) -> &Self {
+        self.factors.as_ref().map_or(self, |f| &f.0)
+    }
+    /// Input channels a tile graph gives this layer for one frame.
+    fn tile_inputs(&self) -> usize {
+        let core = self.core();
+        let groups = self.factors.as_ref().map_or(1, |f| f.2);
+        core.shape[1] * groups / if core.frames.is_some() { 3 } else { 1 }
+    }
+    /// A causal or factor-only layer runs in tile graphs only.
+    fn standalone(&self) -> Result<()> {
+        if self.frames.is_some() || self.factors.as_ref().is_some_and(|f| f.0.frames.is_some() || std::ptr::eq(&*f.0.weight, &*self.weight)) {
+            return Err(Error::InvalidShape("tile-only convolution".into()));
+        }
+        Ok(())
+    }
     /// Upload (narrowing for BF16) the weight `[out, in, kh, kw]` and bias.
     pub fn new(
         weight: &[f32],
@@ -554,6 +618,7 @@ impl Conv2d {
                     shape,
                     precision,
                     factors: None,
+                    frames: None,
                     weight: imp::buffer_feed(context, weight, &shape, precision)?,
                     bias: imp::buffer_feed(context, bias, &[1, shape[0], 1, 1], precision)?,
                 })
@@ -593,6 +658,7 @@ impl Conv2d {
         count(&[geometry.batch, co, oh, ow])?;
         #[cfg(target_os = "macos")]
         {
+            self.standalone()?;
             imp::conv2d(self, input, geometry, [oh, ow])
         }
         #[cfg(not(target_os = "macos"))]
@@ -631,6 +697,7 @@ impl Conv2d {
         }
         #[cfg(target_os = "macos")]
         {
+            self.standalone()?;
             imp::conv2d_statistics(self, input, geometry, [oh, ow], groups)
         }
         #[cfg(not(target_os = "macos"))]
@@ -679,7 +746,7 @@ impl Conv2d {
                 [channels / 4, height * 2, width * 2]
             }
             Prepare::PadBottomRight => [channels, height + 1, width + 1],
-            Prepare::PixelShuffle => return Err(invalid()),
+            Prepare::PixelShuffle | Prepare::PixelShuffleFrames => return Err(invalid()),
         };
         let geometry = Conv2dInput {
             batch: 1,
@@ -711,6 +778,7 @@ impl Conv2d {
         }
         #[cfg(target_os = "macos")]
         {
+            self.standalone()?;
             imp::conv2d_stage(self, input, stage, &geometry, [oh, ow])
         }
         #[cfg(not(target_os = "macos"))]
@@ -748,6 +816,18 @@ pub enum TileStep<'a> {
         bias: &'a [f32],
         layer: &'a Conv2d,
     },
+    /// Single-head self-attention over each frame's sites with its residual
+    /// add: group normalization (learned `weight`, `bias`) without SiLU, the
+    /// `query`, `key` and `value` projections, attention as
+    /// [`attention_bf16`], `out`, and the step's input added.
+    Attention {
+        weight: &'a [f32],
+        bias: &'a [f32],
+        query: &'a Bf16Linear,
+        key: &'a Bf16Linear,
+        value: &'a Bf16Linear,
+        out: &'a Bf16Linear,
+    },
 }
 
 /// A run of VAE tile steps as one graph. Every normalization takes its group
@@ -773,17 +853,119 @@ pub fn tile_chain_with_groups(
     chain: &TileChain<'_>,
     narrow: Option<(usize, usize)>,
 ) -> Result<DeviceBf16> {
-    let [batch, mut c, mut h, mut w] = input.shape;
-    let invalid = |at: usize| Error::InvalidShape(format!("tile step {at} on {:?}", input.shape));
-    if batch != 1 || chain.groups == 0 || chain.steps.is_empty() {
+    let plan = tile_plan(input.shape, chain, narrow, true)?;
+    if input.shape[0] != 1 || plan.output[0] != 1 || !plan.carried.is_empty() {
+        return Err(Error::InvalidShape(format!(
+            "tile chain over frames on {:?}",
+            input.shape
+        )));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        imp::tile_chain(input, chain, &plan, narrow, None)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
+/// The frames a stream's causal layers carry from one [`tile_stream`] call
+/// to the next, on the device. A default state starts a stream.
+#[derive(Default)]
+pub struct TileState {
+    carried: Vec<DeviceBf16>,
+    started: bool,
+}
+
+impl TileState {
+    /// Whether a call has run since the state was made.
+    pub fn started(&self) -> bool {
+        self.started
+    }
+}
+
+/// [`tile_chain_with_groups`] on `[frames, channels, height, width]`, one
+/// call per run of consecutive frames of a stream. Normalization statistics
+/// and attention are per frame. A layer marked with
+/// [`Conv2d::set_tile_frames`] reads three frames: the frames it needs from
+/// before this call come from `state` (the stream's first frame, repeated,
+/// on the first call) and the frames the next call needs are left there, so
+/// calls on consecutive runs compute what one call on all the frames would.
+/// The same chain must be used for every call on a state. On an error the
+/// state is unchanged.
+pub fn tile_stream(
+    input: &DeviceBf16,
+    chain: &TileChain<'_>,
+    narrow: Option<(usize, usize)>,
+    state: &mut TileState,
+) -> Result<DeviceBf16> {
+    let plan = tile_plan(input.shape, chain, narrow, !state.started)?;
+    if state.started
+        && (state.carried.len() != plan.carried.len()
+            || state.carried.iter().zip(&plan.carried).any(|(a, b)| a.shape != *b))
+    {
+        return Err(Error::InvalidShape("tile stream state".into()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        imp::tile_chain(input, chain, &plan, narrow, Some(state))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(Error::Unsupported)
+    }
+}
+
+/// A validated chain: its output shape and each causal layer's carried
+/// frames `[frames, channels, height, width]`, in graph order.
+struct TilePlan {
+    output: [usize; 4],
+    carried: Vec<[usize; 4]>,
+    first: bool,
+}
+
+fn tile_plan(
+    shape: [usize; 4],
+    chain: &TileChain<'_>,
+    narrow: Option<(usize, usize)>,
+    first: bool,
+) -> Result<TilePlan> {
+    let [mut n, mut c, mut h, mut w] = shape;
+    let invalid = |at: usize| Error::InvalidShape(format!("tile step {at} on {shape:?}"));
+    if n == 0 || chain.groups == 0 || chain.steps.is_empty() {
         return Err(invalid(0));
     }
-    let bf16 = |layer: &Conv2d| layer.precision == Precision::Bf16;
+    let mut carried = Vec::new();
+    let bf16 = |layer: &Conv2d| {
+        layer.precision == Precision::Bf16
+            && layer
+                .factors
+                .as_ref()
+                .is_none_or(|f| f.0.precision == Precision::Bf16 && f.1.precision == Precision::Bf16)
+    };
     let normalized = |c: usize, terms: [&[f32]; 2]| {
         let groups = narrow
             .filter(|&(limit, _)| c <= limit)
             .map_or(chain.groups, |(_, g)| g);
         groups != 0 && c.is_multiple_of(groups) && terms.iter().all(|t| t.len() == c)
+    };
+    // A layer on `frames` of `[c, h, w]`: its output frame count, noting what
+    // a causal layer carries. `None` when the frames do not fit its stride.
+    let mut site = |layer: &Conv2d, frames: usize, [c, h, w]: [usize; 3]| -> Option<usize> {
+        if layer.tile_inputs() != c {
+            return None;
+        }
+        let Some(stride) = layer.core().frames else {
+            return Some(frames);
+        };
+        let keep = 3 - stride;
+        let length = frames + if first { 2 } else { keep };
+        if length < 3 || !(length - 3).is_multiple_of(stride) {
+            return None;
+        }
+        carried.push([keep, c, h, w]);
+        Some((length - 3) / stride + 1)
     };
     for (at, step) in chain.steps.iter().enumerate() {
         match *step {
@@ -793,17 +975,21 @@ pub fn tile_chain_with_groups(
                 stride,
                 padding,
             } => {
-                let [pc, ph, pw] = match prepare {
-                    Prepare::None => [c, h, w],
-                    Prepare::PixelShuffle if c.is_multiple_of(4) => [c / 4, h * 2, w * 2],
-                    Prepare::PadBottomRight => [c, h + 1, w + 1],
-                    Prepare::PixelShuffle => return Err(invalid(at)),
+                let [pn, pc, ph, pw] = match prepare {
+                    Prepare::None => [n, c, h, w],
+                    Prepare::PixelShuffle if c.is_multiple_of(4) => [n, c / 4, h * 2, w * 2],
+                    Prepare::PadBottomRight => [n, c, h + 1, w + 1],
+                    Prepare::PixelShuffleFrames if c.is_multiple_of(8) => {
+                        [2 * n - usize::from(first), c / 8, h * 2, w * 2]
+                    }
+                    Prepare::PixelShuffle | Prepare::PixelShuffleFrames => return Err(invalid(at)),
                 };
-                if !bf16(layer) || layer.shape[1] != pc {
+                if !bf16(layer) {
                     return Err(invalid(at));
                 }
+                n = site(layer, pn, [pc, ph, pw]).ok_or_else(|| invalid(at))?;
                 let geometry = Conv2dInput {
-                    batch: 1,
+                    batch: n,
                     height: ph,
                     width: pw,
                     stride: [stride; 2],
@@ -815,24 +1001,32 @@ pub fn tile_chain_with_groups(
             TileStep::Block {
                 weight,
                 bias,
-                first,
+                first: one,
                 weight2,
                 bias2,
                 second,
                 shortcut,
             } => {
-                let co = first.shape[0];
+                let co = one.shape[0];
                 let shortcut_fits = match shortcut {
-                    Some(shortcut) => bf16(shortcut) && shortcut.shape == [co, c, 1, 1],
+                    Some(shortcut) => {
+                        bf16(shortcut)
+                            && shortcut.shape == [co, c, 1, 1]
+                            && shortcut.frames.is_none()
+                            && shortcut.factors.is_none()
+                    }
                     None => co == c,
                 };
                 if !normalized(c, [weight, bias])
                     || !normalized(co, [weight2, bias2])
-                    || first.shape != [co, c, 3, 3]
-                    || second.shape != [co, co, 3, 3]
-                    || !bf16(first)
+                    || one.shape[2..] != [3, 3]
+                    || second.shape[2..] != [3, 3]
+                    || second.shape[0] != co
+                    || !bf16(one)
                     || !bf16(second)
                     || !shortcut_fits
+                    || site(one, n, [c, h, w]) != Some(n)
+                    || site(second, n, [co, h, w]) != Some(n)
                 {
                     return Err(invalid(at));
                 }
@@ -843,22 +1037,38 @@ pub fn tile_chain_with_groups(
                 bias,
                 layer,
             } => {
-                if !normalized(c, [weight, bias]) || !bf16(layer) || layer.shape[1..] != [c, 3, 3] {
+                if !normalized(c, [weight, bias])
+                    || !bf16(layer)
+                    || layer.shape[2..] != [3, 3]
+                    || site(layer, n, [c, h, w]) != Some(n)
+                {
                     return Err(invalid(at));
                 }
                 c = layer.shape[0];
             }
+            TileStep::Attention {
+                weight,
+                bias,
+                query,
+                key,
+                value,
+                out,
+            } => {
+                if !normalized(c, [weight, bias])
+                    || [query, key, value, out].iter().any(|l| l.n != c || l.k != c)
+                    || h * w > 16384
+                {
+                    return Err(invalid(at));
+                }
+            }
         }
-        count(&[1, c, h, w])?;
+        count(&[n, c, h, w])?;
     }
-    #[cfg(target_os = "macos")]
-    {
-        imp::tile_chain(input, chain, [1, c, h, w], narrow)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(Error::Unsupported)
-    }
+    Ok(TilePlan {
+        output: [n, c, h, w],
+        carried,
+        first,
+    })
 }
 
 /// A BF16 `[1, channels, height, width]` image held on the Metal device
@@ -912,6 +1122,11 @@ pub enum Prepare {
     PixelShuffle,
     /// One zero row below and one zero column right of the image.
     PadBottomRight,
+    /// [`tile_stream`] only: `[n, 8c, h, w]` to `[2n, c, 2h, 2w]`. Channels
+    /// are `(phase * c + channel) * 4 + dy * 2 + dx`: each frame becomes its
+    /// two temporal phases, each a `pixel_shuffle(2)`. The first call of a
+    /// stream drops the first frame's second phase.
+    PixelShuffleFrames,
 }
 
 /// A residual input for [`Conv2d::apply_stage`], with the 1x1 convolution it
@@ -1038,7 +1253,7 @@ mod imp {
     use std::sync::LazyLock;
 
     use objc2::rc::{autoreleasepool, Retained};
-    use objc2_foundation::NSNumber;
+    use objc2_foundation::{NSArray, NSNumber};
     use objc2_metal_performance_shaders::MPSDataType;
     use objc2_metal_performance_shaders_graph::{
         MPSGraph, MPSGraphConvolution2DOpDescriptor, MPSGraphConvolution3DOpDescriptor,
@@ -1048,7 +1263,7 @@ mod imp {
 
     use super::{
         Bf16Linear, Conv2d, Conv2dInput, Convolution, DeviceBf16, Precision, Prepare, Stage,
-        TileChain, TileStep,
+        TileChain, TilePlan, TileState, TileStep,
     };
     use crate::graph::{lock, CachedGraph};
     use crate::tensor::{f32_bytes, f32_bytes_mut, try_zeroed, u16_bytes, u16_bytes_mut};
@@ -1781,6 +1996,9 @@ mod imp {
                             &current, 3, 2, 1, 2, true, None,
                         )
                     },
+                    Prepare::PixelShuffleFrames => {
+                        return Err(Error::InvalidShape("frame shuffle in a stage".into()))
+                    }
                     Prepare::PadBottomRight => unsafe {
                         g.padTensor_withPaddingMode_leftPadding_rightPadding_constantValue_name(
                             &current,
@@ -1860,23 +2078,34 @@ mod imp {
     pub(super) fn tile_chain(
         input: &DeviceBf16,
         chain: &TileChain<'_>,
-        output: [usize; 4],
+        plan: &TilePlan,
         group_override: Option<(usize, usize)>,
+        state: Option<&mut TileState>,
     ) -> Result<DeviceBf16> {
         let xs = input.shape;
         let groups = chain.groups;
+        let first = plan.first;
         let context = Context::shared()?;
         autoreleasepool(|_| {
             // Feeds in the order the builder makes its placeholders: the input,
-            // the known terms, then each step's normalization terms and layers.
+            // the carried frames of a continuing stream, then each step's
+            // normalization terms and layers.
+            enum Item<'a> {
+                Hosted(usize),
+                Layer(&'a Conv2d),
+                Linear(&'a Bf16Linear),
+            }
             let mut hosted = Vec::new();
-            let mut order: Vec<std::result::Result<usize, &Conv2d>> = Vec::new();
-            let mut term = |values: &[f32], order: &mut Vec<_>| -> Result<()> {
+            let mut order: Vec<Item<'_>> = Vec::new();
+            let mut term = |values: &[f32], order: &mut Vec<Item<'_>>| -> Result<()> {
                 hosted.push(bf16_buffer(context, values, &[1, values.len(), 1, 1])?);
-                order.push(Ok(hosted.len() - 1));
+                order.push(Item::Hosted(hosted.len() - 1));
                 Ok(())
             };
             let mut key = format!("conv2d.tile:{xs:?}:{groups}:{group_override:?}");
+            if state.is_some() {
+                key += if first { ":first" } else { ":next" };
+            }
             for step in chain.steps {
                 match *step {
                     TileStep::Conv {
@@ -1885,7 +2114,7 @@ mod imp {
                         stride,
                         padding,
                     } => {
-                        order.push(Err(layer));
+                        order.push(Item::Layer(layer));
                         key += &format!(":c{:?}{prepare:?}{stride}{padding}", layer.shape);
                     }
                     TileStep::Block {
@@ -1899,11 +2128,11 @@ mod imp {
                     } => {
                         term(weight, &mut order)?;
                         term(bias, &mut order)?;
-                        order.push(Err(first));
+                        order.push(Item::Layer(first));
                         term(weight2, &mut order)?;
                         term(bias2, &mut order)?;
-                        order.push(Err(second));
-                        order.extend(shortcut.map(Err));
+                        order.push(Item::Layer(second));
+                        order.extend(shortcut.map(Item::Layer));
                         key += &format!(":b{}{}", first.shape[0], shortcut.is_some());
                     }
                     TileStep::Out {
@@ -1913,20 +2142,38 @@ mod imp {
                     } => {
                         term(weight, &mut order)?;
                         term(bias, &mut order)?;
-                        order.push(Err(layer));
+                        order.push(Item::Layer(layer));
                         key += &format!(":o{:?}", layer.shape);
+                    }
+                    TileStep::Attention {
+                        weight,
+                        bias,
+                        query,
+                        key: keys,
+                        value,
+                        out,
+                    } => {
+                        term(weight, &mut order)?;
+                        term(bias, &mut order)?;
+                        order.extend([query, keys, value, out].map(Item::Linear));
+                        key += ":a";
                     }
                 }
             }
-            for layer in order.iter().filter_map(|item| item.as_ref().err()) {
-                key += &format!(":g{}", layer.factors.as_ref().map_or(0, |f| f.2));
+            for item in &order {
+                if let Item::Layer(layer) = item {
+                    key += &format!(":g{}", layer.factors.as_ref().map_or(0, |f| f.2));
+                    if let Some(stride) = layer.core().frames {
+                        key += &format!("t{stride}");
+                    }
+                }
             }
             let entry = GRAPHS.get_or_build(&key, |g| {
                 let bf16 = DataType::BF16.mps();
                 // SAFETY (every unsafe block below): the tensors belong to this
                 // graph, operands broadcast or have equal shapes, descriptors
                 // take plain integers in the NCHW/OIHW layouts, and each
-                // reshape or shuffle keeps the element count.
+                // reshape, shuffle, slice or gather stays inside its tensor.
                 let wide = |t: &MPSGraphTensor| unsafe {
                     g.castTensor_toType_name(t, DataType::F32.mps(), None)
                 };
@@ -1958,12 +2205,32 @@ mod imp {
                 let step = |op: u8, a: &MPSGraphTensor, b: &MPSGraphTensor| {
                     narrow(&binary(op, &wide(a), &wide(b)))
                 };
+                let frames_of = |t: &MPSGraphTensor, start: usize, length: usize| unsafe {
+                    g.sliceTensor_dimension_start_length_name(
+                        t,
+                        0,
+                        start as isize,
+                        length as isize,
+                        None,
+                    )
+                };
+                let join = |parts: &[&MPSGraphTensor], axis: isize| unsafe {
+                    g.concatTensors_dimension_name(&NSArray::from_slice(parts), axis, None)
+                };
                 let inputs = std::cell::RefCell::new(Vec::new());
                 let feed = |shape: &[usize]| {
                     let t = placeholder(g, shape, DataType::BF16);
                     inputs.borrow_mut().push(t.clone());
                     t
                 };
+                let mut current = feed(&xs);
+                // A continuing stream's carried frames, in causal-layer order.
+                let carried_in: Vec<_> = if first {
+                    Vec::new()
+                } else {
+                    plan.carried.iter().map(|shape| feed(shape)).collect()
+                };
+                let carried_out = std::cell::RefCell::new(Vec::new());
                 let kernel_op = |x: &MPSGraphTensor,
                                 shape: [usize; 4],
                                 stride: usize,
@@ -1985,27 +2252,102 @@ mod imp {
                         Ok(g.additionWithPrimaryTensor_secondaryTensor_name(&conv, &bias, None))
                     }
                 };
-                let mut layers = order.iter().filter_map(|item| item.as_ref().err().copied());
-                let mut convolve = |x: &MPSGraphTensor, shape: [usize; 4], stride: usize,
-                                    padding: usize| -> Result<Retained<MPSGraphTensor>> {
-                    let layer = layers.next().ok_or_else(|| Error::InvalidShape("tile feed".into()))?;
-                    if layer.shape != shape {
-                        return Err(Error::InvalidShape("tile layer order".into()));
-                    }
-                    if let Some(parts) = layer.factors.as_ref() {
-                        let y = kernel_op(x, parts.0.shape, stride, padding, parts.2)?;
-                        kernel_op(&y, parts.1.shape, 1, 0, 1)
+                // The convolving part of a layer on `[n, c, h, w]`. A causal
+                // layer joins the frames before these to them, leaves the
+                // frames the next call needs as an output, and convolves each
+                // output frame's three input frames as one image of three
+                // times the channels (per group, when grouped).
+                let core_op = |x: &MPSGraphTensor,
+                               core: &Conv2d,
+                               [n, c, h, w]: [usize; 4],
+                               stride: usize,
+                               padding: usize,
+                               count: usize|
+                 -> Result<(Retained<MPSGraphTensor>, usize)> {
+                    let Some(time) = core.frames else {
+                        return Ok((kernel_op(x, core.shape, stride, padding, count)?, n));
+                    };
+                    let held = 3 - time;
+                    let before = if first {
+                        let head = frames_of(x, 0, 1);
+                        join(&[&head, &head], 0)
                     } else {
-                        kernel_op(x, shape, stride, padding, 1)
+                        let at = carried_out.borrow().len();
+                        carried_in[at].clone()
+                    };
+                    let length = n + if first { 2 } else { held };
+                    let all = join(&[&before, x], 0);
+                    carried_out
+                        .borrow_mut()
+                        .push(keep(&frames_of(&all, length - held, held)));
+                    let out = (length - 3) / time + 1;
+                    let taps: Vec<_> = (0..3)
+                        .map(|tap| {
+                            if time == 1 {
+                                frames_of(&all, tap, out)
+                            } else {
+                                let picked: Vec<i32> =
+                                    (0..out).map(|j| (tap + time * j) as i32).collect();
+                                // SAFETY: plain Int32 bytes; indices are below `length`.
+                                unsafe {
+                                    let bytes = std::slice::from_raw_parts(
+                                        picked.as_ptr().cast::<u8>(),
+                                        picked.len() * 4,
+                                    );
+                                    let index = g.constantWithData_shape_dataType(
+                                        &objc2_foundation::NSData::with_bytes(bytes),
+                                        &shape_array(&[out]),
+                                        MPSDataType::Int32,
+                                    );
+                                    g.gatherWithUpdatesTensor_indicesTensor_axis_batchDimensions_name(
+                                        &all, &index, 0, 0, None,
+                                    )
+                                }
+                            }
+                        })
+                        .collect();
+                    // [out, 3, c, h, w]; grouped layers want each group's three
+                    // frames together: [out, count, 3, c / count, h, w].
+                    let stacked = unsafe {
+                        g.stackTensors_axis_name(
+                            &NSArray::from_slice(&[&*taps[0], &*taps[1], &*taps[2]]),
+                            1,
+                            None,
+                        )
+                    };
+                    let packed = if count == 1 {
+                        stacked
+                    } else {
+                        let split = reshape(&stacked, &[out, 3, count, c / count, h, w]);
+                        unsafe { g.transposeTensor_dimension_withDimension_name(&split, 1, 2, None) }
+                    };
+                    let image = reshape(&packed, &[out, 3 * c, h, w]);
+                    Ok((kernel_op(&image, core.shape, stride, padding, count)?, out))
+                };
+                let mut layers = order.iter().filter_map(|item| match item {
+                    Item::Layer(layer) => Some(*layer),
+                    _ => None,
+                });
+                let mut convolve = |x: &MPSGraphTensor,
+                                    dims: [usize; 4],
+                                    stride: usize,
+                                    padding: usize|
+                 -> Result<(Retained<MPSGraphTensor>, usize)> {
+                    let layer = layers.next().ok_or_else(|| Error::InvalidShape("tile feed".into()))?;
+                    if let Some(parts) = layer.factors.as_ref() {
+                        let (y, n) = core_op(x, &parts.0, dims, stride, padding, parts.2)?;
+                        Ok((kernel_op(&y, parts.1.shape, 1, 0, 1)?, n))
+                    } else {
+                        core_op(x, layer, dims, stride, padding, 1)
                     }
                 };
-                // Group normalization and SiLU of a kept BF16 [1, c, h, w]
-                // tensor, with the group mean (Float32 reduction) and variance
+                // Group normalization of a kept BF16 [n, c, h, w] tensor per
+                // frame, with the group mean (Float32 reduction) and variance
                 // (BF16 reduction) taken here. Makes the learned weight and
-                // bias placeholders.
-                let activate = |t: &MPSGraphTensor, [c, h, w]: [usize; 3]| {
+                // bias placeholders; the result is Float32, to be narrowed.
+                let normalize = |t: &MPSGraphTensor, [n, c, h, w]: [usize; 4]| {
                     let groups = group_override.filter(|&(limit, _)| c <= limit).map_or(groups, |(_, g)| g);
-                    let flat = reshape(t, &[1, groups, c / groups * h * w]);
+                    let flat = reshape(t, &[n, groups, c / groups * h * w]);
                     let reduce = shape_array(&[2]);
                     let (mean, variance) = unsafe {
                         (
@@ -2017,30 +2359,52 @@ mod imp {
                     let shifted = narrow(&binary(b'+', &wide(&keep(&variance)), &scalar(1e-6)));
                     let root = unsafe { g.squareRootWithTensor_name(&wide(&shifted), None) };
                     let rstd = narrow(&binary(b'/', &scalar(1.), &root));
-                    let per_group = [1, groups, 1, 1, 1];
-                    let grouped = reshape(t, &[1, groups, c / groups, h, w]);
+                    let per_group = [n, groups, 1, 1, 1];
+                    let grouped = reshape(t, &[n, groups, c / groups, h, w]);
                     let centred = step(b'-', &grouped, &reshape(&mean, &per_group));
                     let scaled = step(b'*', &centred, &reshape(&rstd, &per_group));
-                    let scaled = reshape(&scaled, &[1, c, h, w]);
+                    let scaled = reshape(&scaled, &[n, c, h, w]);
                     let (weight, bias) = (feed(&[1, c, 1, 1]), feed(&[1, c, 1, 1]));
-                    let f = wide(&step(b'+', &step(b'*', &scaled, &weight), &bias));
+                    wide(&step(b'+', &step(b'*', &scaled, &weight), &bias))
+                };
+                // [`normalize`] and SiLU.
+                let activate = |t: &MPSGraphTensor, dims: [usize; 4]| {
+                    let f = normalize(t, dims);
                     unsafe {
                         let sigmoid = g.sigmoidWithTensor_name(&f, None);
                         g.castTensor_toType_name(&binary(b'*', &f, &sigmoid), bf16, None)
                     }
                 };
-                let [_, mut c, mut h, mut w] = xs;
-                let mut current = feed(&xs);
+                let [mut n, mut c, mut h, mut w] = xs;
                 for step_ in chain.steps {
                     match *step_ {
                         TileStep::Conv { layer, prepare, stride, padding } => {
                             let prepared = match prepare {
                                 Prepare::None => current.clone(),
                                 Prepare::PixelShuffle => unsafe {
-                                    (h, w) = (h * 2, w * 2);
+                                    (c, h, w) = (c / 4, h * 2, w * 2);
                                     g.depthToSpace2DTensor_widthAxis_heightAxis_depthAxis_blockSize_usePixelShuffleOrder_name(
                                         &current, 3, 2, 1, 2, true, None,
                                     )
+                                },
+                                Prepare::PixelShuffleFrames => unsafe {
+                                    let phases = reshape(&current, &[2 * n, c / 2, h, w]);
+                                    let all = g.depthToSpace2DTensor_widthAxis_heightAxis_depthAxis_blockSize_usePixelShuffleOrder_name(
+                                        &phases, 3, 2, 1, 2, true, None,
+                                    );
+                                    (c, h, w) = (c / 8, h * 2, w * 2);
+                                    n *= 2;
+                                    if first {
+                                        n -= 1;
+                                        let head = frames_of(&all, 0, 1);
+                                        if n == 1 {
+                                            head
+                                        } else {
+                                            join(&[&head, &frames_of(&all, 2, n - 1)], 0)
+                                        }
+                                    } else {
+                                        all
+                                    }
                                 },
                                 Prepare::PadBottomRight => unsafe {
                                     (h, w) = (h + 1, w + 1);
@@ -2055,37 +2419,77 @@ mod imp {
                                 },
                             };
                             let [_, _, kh, kw] = layer.shape;
-                            current = keep(&*convolve(&prepared, layer.shape, stride, padding)?);
+                            let (y, frames) = convolve(&prepared, [n, c, h, w], stride, padding)?;
+                            current = keep(&y);
+                            n = frames;
                             (h, w) = ((h + 2 * padding - kh) / stride + 1, (w + 2 * padding - kw) / stride + 1);
                             c = layer.shape[0];
                         }
-                        TileStep::Block { first, shortcut, .. } => {
-                            let co = first.shape[0];
-                            let active = activate(&current, [c, h, w]);
-                            let inner = keep(&*convolve(&active, [co, c, 3, 3], 1, 1)?);
-                            let active = activate(&inner, [co, h, w]);
-                            let y = keep(&*convolve(&active, [co, co, 3, 3], 1, 1)?);
+                        TileStep::Block { first: one, shortcut, .. } => {
+                            let co = one.shape[0];
+                            let active = activate(&current, [n, c, h, w]);
+                            let inner = keep(&convolve(&active, [n, c, h, w], 1, 1)?.0);
+                            let active = activate(&inner, [n, co, h, w]);
+                            let y = keep(&convolve(&active, [n, co, h, w], 1, 1)?.0);
                             let side = match shortcut {
-                                Some(_) => keep(&*convolve(&current, [co, c, 1, 1], 1, 0)?),
+                                Some(_) => keep(&convolve(&current, [n, c, h, w], 1, 0)?.0),
                                 None => current.clone(),
                             };
                             current = step(b'+', &side, &y);
                             c = co;
                         }
                         TileStep::Out { layer, .. } => {
-                            let active = activate(&current, [c, h, w]);
-                            current = keep(&*convolve(&active, layer.shape, 1, 1)?);
+                            let active = activate(&current, [n, c, h, w]);
+                            current = keep(&convolve(&active, [n, c, h, w], 1, 1)?.0);
                             c = layer.shape[0];
+                        }
+                        TileStep::Attention { .. } => {
+                            let sites = h * w;
+                            let normal = narrow(&normalize(&current, [n, c, h, w]));
+                            let tokens = unsafe {
+                                g.transposeTensor_dimension_withDimension_name(
+                                    &reshape(&normal, &[n, c, sites]),
+                                    1,
+                                    2,
+                                    None,
+                                )
+                            };
+                            let rows = reshape(&tokens, &[n * sites, c]);
+                            let project = |x: &MPSGraphTensor| {
+                                let (weight, bias) = (feed(&[c, c]), feed(&[c]));
+                                keep(&super::chain::build::linear(g, x, &weight, &bias))
+                            };
+                            let heads = [n, 1, sites, c];
+                            let q = reshape(&project(&rows), &heads);
+                            let k = reshape(&project(&rows), &heads);
+                            let v = reshape(&project(&rows), &heads);
+                            let attended = keep(&super::chain::build::attention(g, &q, &k, &v, c));
+                            let out = project(&reshape(&attended, &[n * sites, c]));
+                            let image = unsafe {
+                                g.transposeTensor_dimension_withDimension_name(
+                                    &reshape(&out, &[n, sites, c]),
+                                    1,
+                                    2,
+                                    None,
+                                )
+                            };
+                            current = step(b'+', &current, &reshape(&image, &[n, c, h, w]));
                         }
                     }
                 }
-                Ok((inputs.into_inner(), vec![current]))
+                let mut outputs = vec![current];
+                outputs.extend(carried_out.into_inner());
+                Ok((inputs.into_inner(), outputs))
             })?;
             let mut feeds: Vec<&TensorData> = vec![&input.data];
+            if let Some(state) = state.as_deref().filter(|_| !first) {
+                feeds.extend(state.carried.iter().map(|frames| &*frames.data));
+            }
             for item in &order {
                 match item {
-                    Ok(index) => feeds.push(&hosted[*index]),
-                    Err(layer) => {
+                    Item::Hosted(index) => feeds.push(&hosted[*index]),
+                    Item::Linear(layer) => feeds.extend([&*layer.weight, &*layer.bias]),
+                    Item::Layer(layer) => {
                         if let Some(parts) = layer.factors.as_ref() {
                             feeds.extend([
                                 &*parts.0.weight,
@@ -2099,15 +2503,29 @@ mod imp {
                     }
                 }
             }
+            let targets: Vec<usize> = (0..=plan.carried.len()).collect();
             let mut results = {
                 let graph = lock(&entry);
                 // Core optimizations only: at the default level these graphs
                 // took about 7 s longer to compile for a 1080p frame's tile
                 // shapes, for the same values and the same run time.
-                graph.run_targets_with(context, &feeds, &[0], true)?
+                graph.run_targets_with(context, &feeds, &targets, true)?
             };
+            let carried: Vec<DeviceBf16> = results
+                .drain(1..)
+                .zip(&plan.carried)
+                .map(|(data, &shape)| DeviceBf16 {
+                    shape,
+                    data,
+                    _graph: Some(entry.clone()),
+                })
+                .collect();
+            if let Some(state) = state {
+                state.carried = carried;
+                state.started = true;
+            }
             Ok(DeviceBf16 {
-                shape: output,
+                shape: plan.output,
                 data: results.swap_remove(0),
                 _graph: Some(entry),
             })
@@ -2300,6 +2718,122 @@ mod tests {
         assert_eq!(run(&dense), [1., 2., 3., 4.]);
         assert_eq!(run(&split), [9., 12., 2., 4.]);
         assert_eq!(run(&dense), [1., 2., 3., 4.]);
+    }
+
+    /// A causal layer reads the two frames before each frame, the first
+    /// frame standing in before the stream starts, and a stream continues
+    /// across calls; the frame shuffle drops the first call's second phase.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs a Metal device"]
+    fn tile_stream_taps_and_shuffle_are_exact() {
+        let mut layer = Conv2d::new(&[1., 2., 4.], &[0.5], [1, 3, 1, 1], Precision::Bf16).unwrap();
+        assert!(layer.set_tile_frames(3).is_err());
+        layer.set_tile_frames(1).unwrap();
+        assert!(layer.apply(&[0.; 3], &Conv2dInput { batch: 1, height: 1, width: 1, stride: [1; 2], padding: [0; 2] }).is_err());
+        let steps = [TileStep::Conv { layer: &layer, prepare: Prepare::None, stride: 1, padding: 0 }];
+        let chain = TileChain { steps: &steps, groups: 1 };
+        let mut state = TileState::default();
+        let run = |frames: &[f32], state: &mut TileState| {
+            let x = DeviceBf16::upload(frames, [frames.len(), 1, 1, 1]).unwrap();
+            tile_stream(&x, &chain, None, state).unwrap().download().unwrap()
+        };
+        assert_eq!(run(&[1., 2.], &mut state), [7.5, 11.5]);
+        assert_eq!(run(&[3.], &mut state), [17.5]);
+        assert_eq!(run(&[1., 2., 3.], &mut TileState::default()), [7.5, 11.5, 17.5]);
+        // One frame without a stream is a plain tile chain's business.
+        let x = DeviceBf16::upload(&[1.], [1, 1, 1, 1]).unwrap();
+        assert!(tile_chain(&x, &chain).is_err());
+
+        // Halving time: output j reads frames 2j-2..=2j.
+        let mut half = Conv2d::new(&[1., 2., 4.], &[0.], [1, 3, 1, 1], Precision::Bf16).unwrap();
+        half.set_tile_frames(2).unwrap();
+        let steps = [TileStep::Conv { layer: &half, prepare: Prepare::None, stride: 1, padding: 0 }];
+        let chain = TileChain { steps: &steps, groups: 1 };
+        let mut state = TileState::default();
+        let run = |frames: &[f32], state: &mut TileState| {
+            let x = DeviceBf16::upload(frames, [frames.len(), 1, 1, 1]).unwrap();
+            tile_stream(&x, &chain, None, state).map(|y| y.download().unwrap())
+        };
+        assert_eq!(run(&[1., 2., 3., 4., 5.], &mut state).unwrap(), [7., 17., 31.]);
+        assert!(run(&[6.], &mut state).is_err(), "an odd run does not fit the stride");
+        assert_eq!(run(&[6., 7.], &mut state).unwrap(), [45.]);
+
+        // Frame shuffle: channel (phase * c + channel) * 4 + dy * 2 + dx.
+        let pass = Conv2d::new(&[1.], &[0.], [1, 1, 1, 1], Precision::Bf16).unwrap();
+        let steps = [TileStep::Conv { layer: &pass, prepare: Prepare::PixelShuffleFrames, stride: 1, padding: 0 }];
+        let chain = TileChain { steps: &steps, groups: 1 };
+        let mut state = TileState::default();
+        let frames: Vec<f32> = (0..16).map(|v| v as f32).collect();
+        let x = DeviceBf16::upload(&frames, [2, 8, 1, 1]).unwrap();
+        let y = tile_stream(&x, &chain, None, &mut state).unwrap();
+        assert_eq!(y.shape(), [3, 1, 2, 2]);
+        assert_eq!(y.download().unwrap(), [0., 1., 2., 3., 8., 9., 10., 11., 12., 13., 14., 15.]);
+        let y = tile_stream(&x, &chain, None, &mut state).unwrap();
+        assert_eq!(y.shape(), [4, 1, 2, 2]);
+        assert_eq!(y.download().unwrap(), frames);
+    }
+
+    /// A stream in two calls equals one call on all its frames, through
+    /// causal dense and grouped layers, a residual block, attention, a
+    /// time-halving layer and a frame shuffle.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs a Metal device"]
+    fn tile_stream_equals_one_call() {
+        let causal = |co: usize, ci: usize, k: usize, seed: u32, time: usize| {
+            let mut layer = Conv2d::new(
+                &noise(co * 3 * ci * k * k, seed, 0.2),
+                &noise(co, seed + 1, 0.1),
+                [co, 3 * ci, k, k],
+                Precision::Bf16,
+            )
+            .unwrap();
+            layer.set_tile_frames(time).unwrap();
+            layer
+        };
+        let plain = |co: usize, ci: usize, k: usize, seed: u32| {
+            Conv2d::new(&noise(co * ci * k * k, seed, 0.2), &noise(co, seed + 1, 0.1), [co, ci, k, k], Precision::Bf16).unwrap()
+        };
+        let linear = |seed: u32| Bf16Linear::new(&noise(64, seed, 0.3), &noise(8, seed + 1, 0.1), 8, 8).unwrap();
+        let (stem, one, half, end) = (causal(8, 3, 3, 1, 1), causal(8, 8, 3, 3, 1), causal(8, 8, 3, 5, 2), causal(32, 8, 3, 7, 1));
+        // Four groups of two channels, three frames each, then a mix.
+        let mut grouped = Conv2d::new(&noise(8 * 6 * 9, 9, 0.2), &[0.; 8], [8, 6, 3, 3], Precision::Bf16).unwrap();
+        grouped.set_tile_frames(1).unwrap();
+        let two = Conv2d::factorized(grouped, plain(8, 8, 1, 11), 4).unwrap();
+        let (up, last) = (plain(8, 4, 3, 13), causal(3, 8, 3, 15, 1));
+        let (q, k, v, o) = (linear(17), linear(19), linear(21), linear(23));
+        let terms: Vec<Vec<f32>> = (0..8).map(|i| noise(8, 30 + i, 0.5).iter().map(|v| v + 1.).collect()).collect();
+        let steps = [
+            TileStep::Conv { layer: &stem, prepare: Prepare::None, stride: 1, padding: 1 },
+            TileStep::Block { weight: &terms[0], bias: &terms[1], first: &one, weight2: &terms[2], bias2: &terms[3], second: &two, shortcut: None },
+            TileStep::Conv { layer: &half, prepare: Prepare::PadBottomRight, stride: 2, padding: 0 },
+            TileStep::Attention { weight: &terms[4], bias: &terms[5], query: &q, key: &k, value: &v, out: &o },
+            TileStep::Conv { layer: &end, prepare: Prepare::None, stride: 1, padding: 1 },
+            TileStep::Conv { layer: &up, prepare: Prepare::PixelShuffleFrames, stride: 1, padding: 1 },
+            TileStep::Out { weight: &terms[6], bias: &terms[7], layer: &last },
+        ];
+        let chain = TileChain { steps: &steps, groups: 4 };
+        let frames = noise(9 * 3 * 8 * 8, 99, 2.);
+        let run = |range: std::ops::Range<usize>, state: &mut TileState| {
+            let x = DeviceBf16::upload(&frames[range.start * 192..range.end * 192], [range.len(), 3, 8, 8]).unwrap();
+            let y = tile_stream(&x, &chain, Some((4, 2)), state).unwrap();
+            (y.shape(), y.download().unwrap())
+        };
+        let (shape, whole) = run(0..9, &mut TileState::default());
+        // Nine frames halve to five, which double to nine.
+        assert_eq!(shape, [9, 3, 8, 8]);
+        let mut state = TileState::default();
+        let (shape, mut parts) = run(0..5, &mut state);
+        assert_eq!(shape, [5, 3, 8, 8]);
+        assert!(state.started());
+        parts.extend(run(5..9, &mut state).1);
+        assert!(whole.iter().any(|v| v.abs() > 0.01) && whole.iter().all(|v| v.is_finite()));
+        // The two-call run evaluates the same sums on other frame batches;
+        // MPSGraph's reductions may differ in the last BF16 place.
+        let worst = whole.iter().zip(&parts).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let scale = whole.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(worst <= scale / 64., "worst {worst} of {scale}");
     }
 
     /// [`tile_chain`] against one [`Conv2d::apply_stage`] run per convolution
